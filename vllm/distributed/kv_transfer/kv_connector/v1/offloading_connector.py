@@ -31,6 +31,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_offloading_group_ids,
+    som_draft_group,
+    som_draft_no_offload,
     validate_extra_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -67,8 +69,15 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return tuple(
             group_id
             for group_id, group in enumerate(self._kv_cache_config.kv_cache_groups)
-            if group.prefix_cacheable and group_id not in offloaded
+            if group.prefix_cacheable
+            and group_id not in offloaded
+            and not som_draft_group(group)
         )
+
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        if not som_draft_no_offload():
+            return super().get_loaded_kv_cache_group_ids(request)
+        return get_offloading_group_ids(self._kv_cache_config)
 
     @property
     def scheduler(self) -> OffloadingConnectorScheduler:

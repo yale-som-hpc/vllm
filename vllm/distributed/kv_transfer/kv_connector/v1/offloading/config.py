@@ -59,7 +59,7 @@ def validate_extra_config(config: OffloadingConfig) -> None:
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
     if kv_cache_config.hisparse_host_num_blocks is None:
-        return kv_cache_config.prefix_cacheable_group_ids
+        return som_offloading_group_ids(kv_cache_config)
     return tuple(
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
@@ -378,3 +378,34 @@ def build_offloading_config(
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
     )
+
+
+def som_draft_no_offload() -> bool:
+    # Fork guard: off unless SOM_DRAFT_NO_OFFLOAD=1; unset keeps upstream behaviour.
+    import os
+
+    return os.environ.get("SOM_DRAFT_NO_OFFLOAD") == "1"
+
+
+def som_draft_group(group) -> bool:
+    if not som_draft_no_offload():
+        return False
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    return issubclass(group.manager_cls, DFlashSlidingWindowManager)
+
+
+def som_offloading_group_ids(kv_cache_config) -> tuple[int, ...]:
+    if not som_draft_no_offload():
+        return kv_cache_config.prefix_cacheable_group_ids
+    import logging
+
+    groups = kv_cache_config.kv_cache_groups
+    ids = kv_cache_config.prefix_cacheable_group_ids
+    kept = tuple(g for g in ids if not som_draft_group(groups[g]))
+    logging.getLogger(__name__).info(
+        "SOM_DRAFT_NO_OFFLOAD: offloading groups %s, excluding drafter groups %s",
+        kept,
+        tuple(g for g in ids if g not in kept),
+    )
+    return kept
