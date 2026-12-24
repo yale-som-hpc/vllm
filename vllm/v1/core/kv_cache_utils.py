@@ -906,6 +906,24 @@ def resolve_kv_cache_block_sizes(
 
     logger.info_once("kv cache group sizes %s", tuple(group_block_sizes))
     logger.info_once("kv lcm block sizes %s", scheduler_block_size)
+    # Fork guard: logged only when SOM_PREFIX_UNIT is set; unset keeps upstream behaviour.
+    if os.environ.get("SOM_PREFIX_UNIT"):
+        logger.info_once(
+            "SOM_PREFIX_GEOMETRY %s",
+            # info_once caches its args, so pass a str, not a list.
+            str(
+                [
+                    (
+                        group.manager_cls.__name__,
+                        size,
+                        bool(group.prefix_cacheable),
+                        bool(group.manager_cls.supports_fine_grained_hash_lookup),
+                        len(group.kv_cache_specs),
+                    )
+                    for group, size in zip(groups, group_block_sizes)
+                ]
+            ),
+        )
 
     # Block hashes are only consumed by prefix caching and KV connectors
     # (P/D, offloading); when neither is active, keep hash_block_size equal

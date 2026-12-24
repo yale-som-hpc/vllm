@@ -1663,6 +1663,16 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     token, and everything from `h` on is recomputed.
     """
 
+    @classmethod
+    def prefix_cacheable(cls, config: ManagerConfig) -> bool:
+        # SOM_PREFIX_DRAFT_COLD: scratch group; the target verifies every draft.
+        # Fork guard: off unless SOM_PREFIX_DRAFT_COLD=1; unset keeps upstream behaviour.
+        import os
+
+        if os.environ.get("SOM_PREFIX_DRAFT_COLD") == "1":
+            return False
+        return super().prefix_cacheable(config)
+
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
