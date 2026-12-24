@@ -8,6 +8,8 @@ SOM_MX4_ACT=bf16 the indexed W4A16 path (BF16 activations, activation key None, 
 expert parameters are deleted so their storage is freed (`replace_parameter` would keep it). Shared
 experts, attention and the drafter/MTP experts stay as they were.
 
+With SOM_MX4_CACHE_DIR set the encoded tensors are cached on disk (som_mx4_cache.py).
+
 `apply` is hooked into Fp8MoEMethod.process_weights_after_loading (som_fq4.py supplies the rounding). Prints one running-total
 `SOM_MX4 {...}` line per converted layer.
 """
@@ -21,6 +23,7 @@ try:
     import fq4
 except ImportError:  # installed beside this file inside vllm
     from vllm.model_executor.layers.quantization import som_fq4 as fq4
+from vllm.model_executor.layers.quantization import som_mx4_cache as cache
 
 GROUP = 32
 EXPERT_CHUNK = 8
@@ -155,8 +158,15 @@ def convert(method, layer) -> tuple[int, int, int]:
     s2 = getattr(layer, f"w2_{scale_name}").data
     tensors = w13.shape[0] + w2.shape[0]
     before = storage_bytes(w13, w2, s13, s2)
-    p13, e13 = encode_experts(w13, s13)
-    p2, e2 = encode_experts(w2, s2)
+    p13, e13, p2, e2 = cache.cached_encode(
+        str(getattr(layer, "layer_name", "")),
+        dict(scale=fq4.scale_mode(), group=GROUP),
+        w13,
+        s13,
+        w2,
+        s2,
+        encode_experts,
+    )
     # Drop the FP8 parameters first: replace_parameter copies a smaller tensor into the old storage.
     for name in ("w13_weight", "w2_weight", f"w13_{scale_name}", f"w2_{scale_name}"):
         delattr(layer, name)
