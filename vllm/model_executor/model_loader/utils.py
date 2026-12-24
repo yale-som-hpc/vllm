@@ -239,6 +239,11 @@ def process_weights_after_loading(
 
     ckpt_modules = model.__dict__.get("_ckpt_modules")
     for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
+        from vllm.model_executor.layers.quantization.som_dense_fp8 import (
+            apply as _som_dense_fp8,
+        )
+
+        _som_dense_fp8(model, name, module)
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
             if (

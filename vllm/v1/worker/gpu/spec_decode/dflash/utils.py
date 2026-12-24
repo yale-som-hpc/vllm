@@ -99,4 +99,9 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             if isinstance(module, LogitsProcessor):
                 module.head_dtype = vllm_config.model_config.head_dtype
 
+    from vllm.model_executor.layers.quantization.som_dense_fp8 import (
+        attach_draft_head as _som_attach_draft_head,
+    )
+
+    _som_attach_draft_head(dflash_model, target_lm_head, vllm_config)
     return dflash_model
