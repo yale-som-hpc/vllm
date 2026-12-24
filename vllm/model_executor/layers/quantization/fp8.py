@@ -763,6 +763,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self._init_moe_kernel(layer)
             return
 
+        from vllm.model_executor.layers.quantization.som_mx4 import apply as _som_mx4
+
+        if _som_mx4(self, layer):
+            return
+
         # Allow for accessing weights and scales in standard way.
         w13 = layer.w13_weight
         w2 = layer.w2_weight
