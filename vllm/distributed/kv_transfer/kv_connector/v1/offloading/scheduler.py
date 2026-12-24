@@ -197,6 +197,7 @@ class _StoreJobSink:
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
         manager = self._scheduler.manager
+        keys = policy.offer(req_context.req_id, keys, self._trigger)
         if drain:
             return manager.prepare_store(
                 keys, req_context, trigger=self._trigger, drain=True
@@ -1044,6 +1045,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req=request,
             offloading_context=RequestOffloadingContext(),
         )
+        policy.register(request, self.config.tokens_per_hash)
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
@@ -2409,3 +2411,5 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def shutdown(self) -> None:
         self.manager.shutdown()
+
+from vllm.v1.core.som_cohort import Deferred, policy
