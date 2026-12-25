@@ -245,6 +245,10 @@ class SharedPoolPolicy(CachePolicy):
         self.unpins.clear()
 
 
+class ShortAlloc(RuntimeError):
+    """The owner could not give every slot asked for (a peer took the free ones)."""
+
+
 class SharedPoolManager(CPUOffloadingManager):
     def __init__(
         self, client: PoolClient, groups: int = 1, parent=None, trace=None, **kwargs
@@ -318,7 +322,7 @@ class SharedPoolManager(CPUOffloadingManager):
             self._policy.call(
                 *[["abort", s, k, g] for s, k, g in zip(slots, keys, gens)]
             )
-            raise RuntimeError(
+            raise ShortAlloc(
                 "shared pool exhausted: every free slot is pinned or being written"
             )
         policy.gens.update(zip(keys, gens))
@@ -355,6 +359,9 @@ class SharedPoolManager(CPUOffloadingManager):
         policy.positions = {k: p for k, p in policy.positions.items() if p is not None}
         try:
             return super()._prepare_store(keys, req_context, **kwargs)
+        except ShortAlloc:
+            # A peer took the room this rank counted on: skip the store, as for a failed eviction.
+            return None
         finally:
             policy.cache.clear()
             policy.owner = list(UNATTRIBUTED_OWNER)

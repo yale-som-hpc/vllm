@@ -550,9 +550,15 @@ class PoolIndex:
             pieces=tuple(pieces),
         )
 
-    def _write_ceiling(self, tenant: int, conv: int) -> int:
+    def _write_ceiling(
+        self, tenant: int, conv: int, writing: tuple[int, int] = (0, 0)
+    ) -> int:
         """Highest end token being written for this conversation (NO_WRITE: none; unknown counts
-        as above everything). READY blocks at or below it are underneath that write."""
+        as above everything). READY blocks at or below it are underneath that write. The
+        requester's own conversation (writing) counts as being written: it is about to extend
+        the chain, and taking its tail would leave the new block behind a hole."""
+        if (tenant, conv) == writing:
+            return 1 << 62
         ceiling = NO_WRITE
         for slot in self.writing_chain.get((tenant, conv), ()):
             if self.pos[slot] < 0:
@@ -566,6 +572,7 @@ class PoolIndex:
         batch_only: bool,
         taken: set[int],
         protected: set[bytes],
+        writing: tuple[int, int] = (0, 0),
     ) -> Iterable[Chunk]:
         """The tenant's evictable chunks: its oldest CHAIN_WINDOW prefix chains, each whole
         and tail first. A chain is never left with a block beyond a hole: from the tail down,
@@ -586,7 +593,7 @@ class PoolIndex:
                     self.chains[(tenant, conv)],
                     key=lambda s: (-self.pos[s], self.stamp[s]),
                 )
-                ceiling = self._write_ceiling(tenant, conv)
+                ceiling = self._write_ceiling(tenant, conv, writing)
             else:
                 members, ceiling = [slot], NO_WRITE
             scanned += 1
@@ -622,7 +629,12 @@ class PoolIndex:
         return active
 
     def _victims(
-        self, n: int, protected: set[bytes], requester: int, partial: bool = False
+        self,
+        n: int,
+        protected: set[bytes],
+        requester: int,
+        partial: bool = False,
+        conv: int = 0,
     ) -> list[tuple[str, int]] | None:
         """At least n slots of whole prefix chunks, as (rule, slot); None if not available.
 
@@ -631,7 +643,9 @@ class PoolIndex:
         oldest = {t: self.stamp[next(iter(lru))] for t, lru in self.tenant_lru.items()}
 
         def chunks_of(tenant: int, batch_only: bool, taken: set[int]):
-            return self._chunks_of(tenant, batch_only, taken, protected)
+            return self._chunks_of(
+                tenant, batch_only, taken, protected, (requester, conv)
+            )
 
         chosen = select_victims(
             n,
@@ -781,8 +795,9 @@ class PoolIndex:
         owner is [tenant, class, conversation tag] and positions the end token of each key
         (-1 unknown): both are recorded on the slots. Slots reserved for this rank go
         first, then free slots, then whole chunks chosen by the fair policy (never one
-        holding a key of this call or in protected). Fewer slots than keys come back only
-        when everything left is pinned or being written.
+        holding a key of this call or in protected). Fewer slots than keys come back when
+        the room cannot be found (everything left is pinned, being written, or protected by the
+        fairness floors); the caller then aborts them and skips the store.
         """
         if not all(0 < len(key) <= KEY_MAX for key in keys):
             raise ValueError("bad pool key")
@@ -793,7 +808,9 @@ class PoolIndex:
         evicted: list[bytes] = []
         deficit = len(keys) - len(reserved) - len(self.free)
         if deficit > 0:
-            for reason, victim in self._victims(deficit, keep, tenant, partial=True):
+            for reason, victim in self._victims(
+                deficit, keep, tenant, partial=True, conv=conv
+            ):
                 evicted.append(self.key[victim])
                 self._evicted(reason, victim, tenant)
                 self._retire(victim)
@@ -880,9 +897,9 @@ class PoolIndex:
         """
         if n <= 0:
             return []
-        tenant = self._owner(owner)[0]
+        tenant, _, conv = self._owner(owner)
         self.last_seen[tenant] = self.clock()
-        victims = self._victims(n, set(protected), tenant)
+        victims = self._victims(n, set(protected), tenant, conv=conv)
         if victims is None:
             return None
         taken = []
@@ -913,8 +930,17 @@ class PoolIndex:
             slot = self._best(key)
             if slot >= 0 and self.phase[slot] == READY:
                 self._touch(slot)
-                if conv and self.conv[slot] != conv and self.tenant[slot] == tenant:
-                    self._retag(slot, conv)
+            if not conv:
+                continue
+            # Every READY copy (the other rank's twin too), or evicting the old
+            # conversation would take the new one's head.
+            for copy in list(self.by_key.get(key, ())):
+                if (
+                    self.phase[copy] == READY
+                    and self.conv[copy] != conv
+                    and self.tenant[copy] == tenant
+                ):
+                    self._retag(copy, conv)
 
     def op_reset(self, rank, drop_ready):
         """Forget what this rank holds: pins, reservations, unpublished writes.
