@@ -14,7 +14,11 @@ the owner can see who holds what:
     a slot names its key and generation.
 
 Workers never talk to the index: they map the region and copy. The owner also serves a
-read-only residency snapshot and a change stream (see "Change stream" below).
+read-only residency snapshot and a change stream (see "Change stream" below), and lets the
+gateway attach as a lease holder (role "holder", pseudo-rank HOLDER): it may only
+`lease_many` and `unlease`, so it can keep the blocks of a queued or tool-calling conversation
+from being evicted under the same lease cap as the engines' commit leases, and its leases die
+with its connection.
 
 Ownership and fairness (CACHE_AWARE.md, phase 1): every slot records the tenant (a small
 integer the gateway derives from its salted tenant id; 0 is the shared "unattributed"
@@ -55,6 +59,9 @@ FRAME = struct.Struct(">I")
 MAX_FRAME = 1 << 28
 TICK_S = 0.5
 OBSERVER = -1
+HOLDER = (
+    2  # the gateway, holding leases for queued requests: its pins are not an engine's
+)
 
 # Fair sharing. Capacity C is the slot count; the floor of an active tenant is C / max(N_active, 4).
 UNATTRIBUTED = 0
@@ -289,7 +296,11 @@ class PoolIndex:
         self.writer = [-1] * n
         self.gen = [0] * n
         self.pins = [0] * n
-        self.rank_pins: dict[int, Counter[int]] = {0: Counter(), 1: Counter()}
+        self.rank_pins: dict[int, Counter[int]] = {
+            0: Counter(),
+            1: Counter(),
+            HOLDER: Counter(),
+        }
         self.by_key: dict[bytes, list[int]] = {}
         self.free = list(range(n - 1, -1, -1))
         self.lru: OrderedDict[int, None] = OrderedDict()  # oldest first
@@ -1375,7 +1386,7 @@ class Server:
             del link.buffer[: 4 + size]
             try:
                 reply = self._handle(link, _decode(body))
-                if link.role == "observer":
+                if link.role in ("observer", "holder"):
                     if not self._send_later(link, FRAME.pack(len(reply)) + reply):
                         self._close(link)
                         return
@@ -1422,6 +1433,9 @@ class Server:
             return
         self.sel.unregister(link.sock)
         link.sock.close()
+        if link.role == "holder" and self.index is not None:
+            # A gateway that died takes its leases with it; nobody else would release them.
+            self.index.op_release_pins(HOLDER)
         if link.role == "sched" and self.index is not None:
             self.index.drop_rank(link.rank)
             self.attached[link.rank] = False
@@ -1514,6 +1528,8 @@ class Server:
             raise RuntimeError("attach first")
         if link.role == "worker":
             raise RuntimeError("workers do not use the index")
+        if link.role == "holder" and name not in ("lease_many", "unlease"):
+            raise RuntimeError("holders only lease and unlease")
         if self.index is None:
             if name == "residency":
                 return [0, []]
@@ -1539,8 +1555,8 @@ class Server:
     ):
         if link.role:
             raise RuntimeError("already attached")
-        if role == "observer":
-            link.role, link.rank = role, OBSERVER
+        if role in ("observer", "holder"):
+            link.role, link.rank = role, OBSERVER if role == "observer" else HOLDER
             link.sock.setblocking(False)
             return dict(epoch=self.epoch)
         if rank not in (0, 1):
