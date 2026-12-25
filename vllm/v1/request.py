@@ -232,6 +232,10 @@ class Request:
         # The number of times this request has been preempted by the scheduler.
         self.num_preemptions = 0
 
+        # Waiting-pass steps this request was skipped because it could not be
+        # scheduled (long_prefill_skip_blocked); reset when it is scheduled.
+        self.num_blocked_skips = 0
+
         self.prefill_stats: PrefillStats | None = PrefillStats()
 
         # Per-request speculative-decoding acceptance accumulator. Populated by

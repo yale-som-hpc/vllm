@@ -11771,7 +11771,9 @@ def test_long_prefill_skip_blocked_admits_short_requests_behind_a_kv_blocked_lon
         ("fcfs", 1, 100, False),  # priority means nothing under FCFS
         ("priority", 1, 100, True),  # bulk, whatever its length
         ("priority", 0, 100, False),  # interactive and short
-        ("priority", 0, 3000, True),  # long by length
+        # Under the priority policy, length does not make an interactive request
+        # skippable: bulk could then take the blocks it is waiting for.
+        ("priority", 0, 3000, False),
     ],
 )
 def test_long_prefill_skip_blocked_only_skips_long_requests(
@@ -11781,9 +11783,111 @@ def test_long_prefill_skip_blocked_only_skips_long_requests(
         long_prefill_skip_blocked=True,
         priority_classes=policy == "priority",
         long_prefill_budget=600,
-        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        scheduler_config=SimpleNamespace(
+            long_prefill_token_threshold=0, long_prefill_max_skips=3
+        ),
     )
-    request = SimpleNamespace(priority=priority)
+    request = SimpleNamespace(priority=priority, num_blocked_skips=0)
     assert Scheduler._skips_blocked_long(stub, request, remaining) is expected
     stub.long_prefill_skip_blocked = False
     assert Scheduler._skips_blocked_long(stub, request, remaining) is False
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_long_prefill_skip_blocked_stops_after_max_skips(policy):
+    stub = SimpleNamespace(
+        long_prefill_skip_blocked=True,
+        priority_classes=policy == "priority",
+        long_prefill_budget=600,
+        scheduler_config=SimpleNamespace(
+            long_prefill_token_threshold=0, long_prefill_max_skips=3
+        ),
+    )
+    request = SimpleNamespace(priority=1, num_blocked_skips=2)
+    assert Scheduler._skips_blocked_long(stub, request, 3000) is True
+    request.num_blocked_skips = 3
+    assert Scheduler._skips_blocked_long(stub, request, 3000) is False
+    stub.scheduler_config.long_prefill_max_skips = 0  # no limit
+    assert Scheduler._skips_blocked_long(stub, request, 3000) is True
+
+
+def test_priority_skip_blocked_does_not_skip_a_kv_blocked_interactive_request():
+    # 19 usable blocks of 16 tokens: the 3000-token interactive request cannot
+    # allocate its first chunk; the 100-token bulk request needs 7 blocks.
+    scheduler, step = _priority_scheduler(
+        600, long_prefill_skip_blocked=True, num_blocks=20
+    )
+    _add_classed_prompts(scheduler, "chat", 1, 3000, priority=0)
+    _add_classed_prompts(scheduler, "bulk", 1, 100, priority=1)
+    assert step() == {}
+    # The interactive request keeps the head: bulk cannot take its blocks.
+    assert scheduler._waiting_exit_counts == {"kv_alloc_fail": 1}
+    assert scheduler._waiting_skip_counts == {}
+    assert [r.request_id for r in scheduler.waiting] == ["chat0", "bulk0"]
+
+
+def test_priority_skip_blocked_stops_the_pass_at_a_kv_blocked_bulk_request():
+    scheduler, step = _priority_scheduler(
+        600, long_prefill_skip_blocked=True, num_blocks=20
+    )
+    _add_classed_prompts(scheduler, "chat", 1, 100, priority=0)
+    _add_classed_prompts(scheduler, "big", 1, 3000, priority=1)
+    _add_classed_prompts(scheduler, "small", 1, 100, priority=1)
+    # chat0 takes 7 of the 19 blocks. big0's 600-token chunk needs 38, so the
+    # pass stops there instead of letting small0 (bulk, behind it) in.
+    assert step() == {"chat0": 100}
+    assert scheduler._waiting_exit_counts == {"bulk_blocked": 1}
+    assert scheduler._waiting_skip_counts == {}
+    assert {r.request_id for r in scheduler.waiting} == {"big0", "small0"}
+
+
+def test_priority_budget_stops_the_pass_at_the_first_bulk_request_without_budget():
+    scheduler, step = _priority_scheduler(600)
+    _add_classed_prompts(scheduler, "chat", 1, 100, priority=0)
+    _add_classed_prompts(scheduler, "bulk", 3, 3000, priority=1)
+    # bulk0 uses the whole 600-token budget; bulk1 and bulk2 are not even looked up.
+    assert step() == {"chat0": 100, "bulk0": 600}
+    assert scheduler._waiting_exit_counts == {"bulk_blocked": 1}
+    assert scheduler._waiting_skip_counts == {}
+    assert len(scheduler.waiting) == 2
+
+
+def test_priority_budget_does_not_hold_back_a_bulk_request_with_one_token_left():
+    """With spec-decode padding, a bulk request that needs 1 token (the rest is
+    a prefix-cache hit) would be capped to 1 token, which is less than its
+    1 + num_spec padded step, and stop the waiting pass every step."""
+    num_spec = 3
+    scheduler = create_scheduler(
+        num_speculative_tokens=num_spec,
+        enable_prefix_caching=True,
+        block_size=16,
+        long_prefill_budget=600,
+        scheduling_policy="priority",
+    )
+    warm, candidate = create_requests(
+        num_requests=2,
+        num_tokens=33,
+        same_prompt=True,
+        max_tokens=1,
+        req_ids=["warm", "candidate"],
+    )
+    (chat,) = create_requests(
+        num_requests=1, num_tokens=100, max_tokens=16, req_ids=["chat"]
+    )
+    warm.priority = candidate.priority = 1
+    chat.priority = 0
+
+    # Cache the 33-token prompt: warm finishes, its two full blocks stay cached.
+    scheduler.add_request(warm)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["warm"] == 33
+    _model_output(scheduler, out, [[100]])
+    assert "warm" in scheduler.finished_req_ids
+
+    # chat waits, so the bulk budget is on. candidate hits 32 of 33 tokens.
+    scheduler.add_request(candidate)
+    scheduler.add_request(chat)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["chat"] == 100
+    assert out.num_scheduled_tokens["candidate"] == 1 + num_spec
+    assert out.scheduled_spec_decode_tokens["candidate"] == [-1] * num_spec

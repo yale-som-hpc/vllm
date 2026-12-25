@@ -72,6 +72,10 @@ class RequestQueue(ABC):
         """Iterate over the queue according to the policy."""
         pass
 
+    def iter_unordered(self) -> Iterator[Request]:
+        """Iterate over the queue in any order, without the cost of ordering."""
+        return iter(self)
+
 
 class FCFSRequestQueue(deque[Request], RequestQueue):
     """A first-come-first-served queue that supports deque operations."""
@@ -197,6 +201,9 @@ class PriorityRequestQueue(RequestQueue):
         while heap_copy:
             yield heapq.heappop(heap_copy)
 
+    def iter_unordered(self) -> Iterator[Request]:
+        return iter(self._heap)
+
 
 class TalliedRequestQueue(RequestQueue):
     """A queue that reports the requests entering and leaving it to a tally."""
@@ -245,6 +252,9 @@ class TalliedRequestQueue(RequestQueue):
 
     def __iter__(self) -> Iterator[Request]:
         return iter(self._queue)
+
+    def iter_unordered(self) -> Iterator[Request]:
+        return self._queue.iter_unordered()
 
 
 def create_request_queue(

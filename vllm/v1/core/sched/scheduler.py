@@ -299,6 +299,7 @@ class Scheduler(SchedulerInterface):
         self._num_preempted_reqs = 0
         # Waiting-pass exits since the last make_stats(), by reason.
         self._waiting_exit_counts: dict[str, int] = {}
+        self._waiting_skip_counts: dict[str, int] = {}
 
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
@@ -966,7 +967,9 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
             )
             is_long_prefill = long_prefill_left is not None and (
-                request.priority > 0 and request.is_prefill_chunk
+                request.priority > 0
+                and request.is_prefill_chunk
+                and self._bulk_prefill_is_long(num_new_tokens)
                 if self.long_prefill_by_priority
                 else num_new_tokens > long_prefill_min_remaining
             )
@@ -1275,6 +1278,25 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
+            def count_skip(reason: str) -> None:
+                self._waiting_skip_counts[reason] = (
+                    self._waiting_skip_counts.get(reason, 0) + 1
+                )
+
+            def stops_on_blocked_bulk(
+                request: Request, from_queue: RequestQueue
+            ) -> bool:
+                # Under the priority policy everything behind a bulk request in
+                # self.waiting / self.async_kv_waiting is bulk too, so skipping
+                # it only reorders bulk against bulk. Only the head of
+                # kv_holding_waiting, which is drained before them, is skipped
+                # so the pass can reach the interactive requests behind it.
+                return (
+                    self.priority_classes
+                    and request.priority > 0
+                    and from_queue is not self.kv_holding_waiting
+                )
+
             num_async_kv_loads = 0
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
@@ -1335,6 +1357,26 @@ class Scheduler(SchedulerInterface):
                 # Check that adding the request still respects the max_loras constraint.
                 if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    self.long_prefill_by_priority
+                    and long_prefill_left is not None
+                    and long_prefill_left <= 0
+                    and request_queue is not self.async_kv_waiting
+                    and request.priority > 0
+                    and self._bulk_prefill_is_long(
+                        request.num_tokens - request.num_computed_tokens
+                    )
+                ):
+                    # The bulk budget is used up. Stop before the prefix-cache and
+                    # connector lookups, whose cost grows with the bulk queue.
+                    # (async_kv_waiting holds KV loads, which take no budget.)
+                    if stops_on_blocked_bulk(request, request_queue):
+                        exit_reason = "bulk_blocked"
+                        break
+                    count_skip("long_budget")
                     skip_request(request_queue)
                     continue
 
@@ -1583,6 +1625,9 @@ class Scheduler(SchedulerInterface):
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     is_long_prefill = long_prefill_left is not None and (
                         request.priority > 0
+                        and self._bulk_prefill_is_long(
+                            request.num_tokens - num_computed_tokens
+                        )
                         if self.long_prefill_by_priority
                         else request.num_tokens - num_computed_tokens
                         > long_prefill_min_remaining
@@ -1594,7 +1639,11 @@ class Scheduler(SchedulerInterface):
                         )
                         if usable <= 0:
                             # Long prefill budget used up: wait for next step.
+                            if stops_on_blocked_bulk(request, request_queue):
+                                exit_reason = "bulk_blocked"
+                                break
                             # Skipping, not breaking, lets later short requests in.
+                            count_skip("long_budget")
                             skip_request(request_queue)
                             continue
                         request_token_budget = min(request_token_budget, usable)
@@ -1629,6 +1678,12 @@ class Scheduler(SchedulerInterface):
                             <= self.max_model_len
                         ):
                             if padded_num_tokens > request_token_budget:
+                                if is_long_prefill:
+                                    # The long-prefill cap made it unschedulable,
+                                    # not the step: let later requests in.
+                                    count_skip("long_budget")
+                                    skip_request(request_queue)
+                                    continue
                                 # Prefer to not schedule than schedule un-padded.
                                 break
                             num_new_tokens = padded_num_tokens
@@ -1663,7 +1718,12 @@ class Scheduler(SchedulerInterface):
                             if self._skips_blocked_long(
                                 request, request.num_tokens - num_computed_tokens
                             ):
+                                if stops_on_blocked_bulk(request, request_queue):
+                                    exit_reason = "bulk_blocked"
+                                    break
                                 self._free_unscheduled_encoder_cache(request)
+                                request.num_blocked_skips += 1
+                                count_skip("mamba_split_zero")
                                 skip_request(request_queue)
                                 continue
                             exit_reason = "mamba_split_zero"
@@ -1796,6 +1856,11 @@ class Scheduler(SchedulerInterface):
                     if self._skips_blocked_long(
                         request, request.num_tokens - num_computed_tokens
                     ):
+                        if stops_on_blocked_bulk(request, request_queue):
+                            exit_reason = "bulk_blocked"
+                            break
+                        request.num_blocked_skips += 1
+                        count_skip("kv_alloc_fail")
                         skip_request(request_queue)
                         continue
                     stopped_on_kv = True
@@ -1922,6 +1987,7 @@ class Scheduler(SchedulerInterface):
                     assert long_prefill_left is not None
                     long_prefill_left -= num_new_tokens
                 request.status = RequestStatus.RUNNING
+                request.num_blocked_skips = 0
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
                 drafts_needed = drafts_needed or not self._drafts_unused(
@@ -3651,11 +3717,18 @@ class Scheduler(SchedulerInterface):
 
     def _interactive_prefill_pending(self) -> bool:
         """Whether a priority <= 0 request is waiting or still prefilling."""
+        # Priority dominates the queue order, so a head with priority > 0 means
+        # the whole queue is bulk.
         return any(
-            r.priority <= 0
+            queue and queue.peek_request().priority <= 0
             for queue in (self.kv_holding_waiting, self.waiting)
-            for r in queue
         ) or any(r.priority <= 0 and r.is_prefill_chunk for r in self.running)
+
+    def _bulk_prefill_is_long(self, remaining: int) -> bool:
+        """Whether a bulk request's prefill is long for the priority budget:
+        more tokens left than one aligned chunk (or one padded spec-decode
+        step), so a request that finishes in one chunk is never held back."""
+        return remaining > max(self.prefill_chunk_alignment, 1 + self.num_spec_tokens)
 
     def _skips_blocked_long(self, request: Request, remaining: int) -> bool:
         """Whether a long request that cannot be scheduled is skipped for this
@@ -3663,12 +3736,16 @@ class Scheduler(SchedulerInterface):
 
         Long means bulk (priority > 0) under the priority policy, and more
         remaining prefill tokens than the long-prefill threshold or budget
-        otherwise.
+        otherwise. A request skipped long_prefill_max_skips times stops being
+        skipped, so the blocks it needs can accumulate.
         """
         if not self.long_prefill_skip_blocked:
             return False
-        if self.priority_classes and request.priority > 0:
-            return True
+        max_skips = self.scheduler_config.long_prefill_max_skips
+        if max_skips and request.num_blocked_skips >= max_skips:
+            return False
+        if self.priority_classes:
+            return request.priority > 0
         min_remaining = (
             self.scheduler_config.long_prefill_token_threshold
             or self.long_prefill_budget
@@ -4077,6 +4154,7 @@ class Scheduler(SchedulerInterface):
         num_deferred = len(self.deferred_waiting)
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         waiting_exit_counts, self._waiting_exit_counts = self._waiting_exit_counts, {}
+        waiting_skip_counts, self._waiting_skip_counts = self._waiting_skip_counts, {}
         long_min_remaining = (
             self.scheduler_config.long_prefill_token_threshold
             or self.long_prefill_budget
@@ -4090,7 +4168,7 @@ class Scheduler(SchedulerInterface):
                     self.kv_holding_waiting,
                     self.async_kv_waiting,
                 )
-                for r in queue
+                for r in queue.iter_unordered()
             )
         queued_workload = None
         if self.queued_workload_tally is not None:
@@ -4102,6 +4180,7 @@ class Scheduler(SchedulerInterface):
             num_waiting_long_reqs=num_waiting_long,
             num_preempted_reqs=num_preempted_reqs,
             waiting_exit_counts=waiting_exit_counts,
+            waiting_skip_counts=waiting_skip_counts,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,

@@ -233,7 +233,15 @@ WAITING_EXIT_REASONS = (
     "defer_prefills",
     "mamba_split_zero",
     "kv_alloc_fail",
+    "bulk_blocked",
     "other",
+)
+
+# Why the waiting pass skipped a request for the step and went on.
+WAITING_SKIP_REASONS = (
+    "kv_alloc_fail",
+    "mamba_split_zero",
+    "long_budget",
 )
 
 
@@ -253,6 +261,9 @@ class SchedulerStats:
     num_preempted_reqs: int = 0
     # waiting-pass exits since the previous stats, by WAITING_EXIT_REASONS
     waiting_exit_counts: dict[str, int] = field(default_factory=dict)
+    # requests skipped in the waiting pass since the previous stats, by
+    # WAITING_SKIP_REASONS
+    waiting_skip_counts: dict[str, int] = field(default_factory=dict)
 
     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
 

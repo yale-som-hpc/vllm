@@ -130,7 +130,8 @@ class SchedulerConfig:
     when chunked prefill is disabled.
 
     Under the priority scheduling policy the cap is class-aware instead: long
-    means priority > 0 (bulk) regardless of prompt length, and the cap applies
+    means priority > 0 (bulk) with more than one aligned chunk (or padded
+    speculative step) of prefill left, and the cap applies
     to the prefill tokens of bulk requests, running and waiting together,
     exactly while a request with priority <= 0 (interactive) is waiting or
     still prefilling. With none, bulk requests use the whole step."""
@@ -143,7 +144,16 @@ class SchedulerConfig:
     instead of stopping the waiting pass, so short requests behind it can still
     be admitted. Short requests are unaffected. The skipped request is retried
     next step, so it can wait longer while short requests keep using the
-    blocks it needs."""
+    blocks it needs. Bounded by long_prefill_max_skips.
+
+    Under the priority policy only the head of the queue of requests that hold
+    KV blocks is skipped. Any other blocked bulk request stops the waiting
+    pass, since everything behind it is bulk too."""
+
+    long_prefill_max_skips: int = Field(default=1000, ge=0)
+    """With long_prefill_skip_blocked, the number of steps a blocked long
+    request is skipped before it is no longer skipped and blocks the waiting
+    pass instead, so that freed KV blocks accumulate for it. 0 for no limit."""
 
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Lower bound on the per-step prefill token limit for pipeline parallelism.
@@ -408,6 +418,7 @@ class SchedulerConfig:
             "long_prefill_token_threshold_adaptive",
             "long_prefill_budget",
             "long_prefill_skip_blocked",
+            "long_prefill_max_skips",
             "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
             "max_num_queued_tokens",

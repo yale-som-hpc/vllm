@@ -30,6 +30,7 @@ from vllm.v1.metrics.spec_decode import SpecDecodingLogging, SpecDecodingProm
 from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     WAITING_EXIT_REASONS,
+    WAITING_SKIP_REASONS,
     CachingMetrics,
     IterationStats,
     MultiModalCacheStats,
@@ -790,6 +791,24 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 },
             )
 
+        counter_waiting_skips = self._counter_cls(
+            name="vllm:scheduler_waiting_skips",
+            documentation=(
+                "Number of requests the waiting-request pass skipped for a "
+                "step and went on past, for each reason."
+            ),
+            labelnames=labelnames + ["reason"],
+        )
+        self.counter_waiting_skips: dict[str, dict[int, Counter]] = {}
+        for skip_reason in WAITING_SKIP_REASONS:
+            self.counter_waiting_skips[skip_reason] = create_metric_per_engine(
+                counter_waiting_skips,
+                {
+                    idx: labelvalues + [skip_reason]
+                    for idx, labelvalues in per_engine_labelvalues.items()
+                },
+            )
+
         counter_prompt_tokens = self._counter_cls(
             name="vllm:prompt_tokens",
             documentation="Number of prefill tokens processed.",
@@ -1241,6 +1260,8 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             )
             for exit_reason, count in scheduler_stats.waiting_exit_counts.items():
                 self.counter_waiting_exit[exit_reason][engine_idx].inc(count)
+            for skip_reason, count in scheduler_stats.waiting_skip_counts.items():
+                self.counter_waiting_skips[skip_reason][engine_idx].inc(count)
             for stage, gauges in self.gauge_kv_fetch_by_stage.items():
                 gauges[engine_idx].set(
                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
