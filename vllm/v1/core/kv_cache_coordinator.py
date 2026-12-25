@@ -380,7 +380,7 @@ class KVCacheCoordinator(ABC):
                 manager = self.single_type_managers[group_idx]
                 manager.block_pool.emit_cached_block_events(
                     request,
-                    len(group_blocks),
+                    group_blocks,
                     manager.block_size,
                     group_idx,
                 )

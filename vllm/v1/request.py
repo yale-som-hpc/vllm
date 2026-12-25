@@ -212,6 +212,8 @@ class Request:
         # trace_headers
         self.trace_headers = trace_headers
         self.session_id = session_id
+        # Tokens of the prefix-cache hit last reported as events (kv_cache_report_mode).
+        self.kv_cache_reported_hit = 0
         self.kv_hints = kv_hints
 
         # True if this request is scheduled as a non-final prefill chunk.

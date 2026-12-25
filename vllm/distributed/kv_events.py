@@ -99,10 +99,15 @@ class BlockStored(KVCacheEvent):
     None when lookahead hashing is disabled.
     """
     lookahead_token_ids: list[list[int]] | None = None
+    """For a report of blocks a request reused: how many tokens the blocks span, sent
+    in place of `token_ids` (left empty) so a long prompt is not copied into every report.
+    """
+    num_tokens: int | None = None
 
     def __hash__(self) -> int:
         return hash(
             (
+                self.num_tokens,
                 tuple(self.block_hashes),
                 self.parent_block_hash,
                 tuple(self.token_ids),
@@ -425,7 +430,12 @@ class ZmqEventPublisher(EventPublisher):
             raise RuntimeError("Publisher is closed")
         if events.data_parallel_rank is None:
             events.data_parallel_rank = self._data_parallel_rank
-        self._event_queue.put(events)
+        try:
+            self._event_queue.put_nowait(events)
+        except queue.Full:
+            # The engine never waits for a consumer: drop the batch and skip its number, so
+            # subscribers see a gap.
+            next(self._seq_gen)
 
     def shutdown(self) -> None:
         """Stop the publisher thread and clean up resources."""

@@ -448,12 +448,15 @@ class KVCacheManager:
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
-        # (e.g. gateway) can learn about them.
+        # (e.g. gateway) can learn about them. A request that waits is looked up at
+        # every step, so a hit is reported once.
         if (
             num_new_computed_tokens > 0
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+            and request.kv_cache_reported_hit != num_new_computed_tokens
         ):
+            request.kv_cache_reported_hit = num_new_computed_tokens
             self.coordinator.emit_cached_block_events(request, computed_blocks)
 
         # The junction to pin is where the lagging sparse-retention group stops

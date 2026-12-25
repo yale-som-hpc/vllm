@@ -376,17 +376,22 @@ class BlockPool:
         kv_cache_group_id: int,
         extra_keys_list: list[tuple[Any, ...] | None],
         lookahead_token_ids: list[list[int]] | None,
+        report_tokens: bool = False,
     ) -> BlockStored:
         """Build a `BlockStored` KV event for `request`.
 
         Shared by `cache_full_blocks` (newly cached blocks) and
         `emit_cached_block_events` (prefix-cache-reused blocks) so both emit
-        identical event shapes for downstream consumers.
+        identical event shapes for downstream consumers. A reuse report (`report_tokens`)
+        names the span by its length, not its token ids.
         """
         return BlockStored(
             block_hashes=block_hashes,
             parent_block_hash=parent_block_hash,
-            token_ids=request.all_token_ids[start_token_idx:end_token_idx],
+            token_ids=[]
+            if report_tokens
+            else request.all_token_ids[start_token_idx:end_token_idx],
+            num_tokens=end_token_idx - start_token_idx if report_tokens else None,
             block_size=block_size,
             lora_id=request.lora_request.adapter_id if request.lora_request else None,
             medium=self.medium,
@@ -400,7 +405,7 @@ class BlockPool:
     def emit_cached_block_events(
         self,
         request: Request,
-        num_cached_blocks: int,
+        blocks: list[KVCacheBlock],
         block_size: int,
         kv_cache_group_id: int,
     ) -> None:
@@ -412,11 +417,14 @@ class BlockPool:
 
         Args:
             request: The request whose prefix cache blocks were reused.
-            num_cached_blocks: Number of blocks that were cache hits.
+            blocks: The group's blocks of the hit, from block 0. Null blocks (a
+                window's or a recurrent state's blocks that are not kept) are not
+                reported, so the hashes are the last ones of the span.
             block_size: Number of tokens per block.
             kv_cache_group_id: The KV cache group ID.
 
         """
+        num_cached_blocks = len(blocks)
         if not self.enable_kv_cache_events or num_cached_blocks == 0:
             return
 
@@ -434,10 +442,12 @@ class BlockPool:
         for i in range(num_cached_blocks):
             block_start = i * block_size
             block_end = block_start + block_size
-            cached_hashes.append(maybe_convert_block_hash(block_hashes[i]))
             extra_keys, curr_mm_idx = self.generate_event_extra_keys(
                 request, block_start, block_end, curr_mm_idx
             )
+            if blocks[i].is_null:
+                continue
+            cached_hashes.append(maybe_convert_block_hash(block_hashes[i]))
             extra_keys_list.append(extra_keys)
             if lookahead_token_ids is not None:
                 lookahead_token_ids.append(
@@ -460,7 +470,7 @@ class BlockPool:
             block_size,
             num_cached_blocks,
             parent_block_hash,
-            len(request.all_token_ids[start_token_idx:end_token_idx]),
+            end_token_idx - start_token_idx,
             kv_cache_group_id,
         )
 
@@ -475,6 +485,7 @@ class BlockPool:
                 kv_cache_group_id=kv_cache_group_id,
                 extra_keys_list=extra_keys_list,
                 lookahead_token_ids=lookahead_token_ids,
+                report_tokens=True,
             )
         )
 

@@ -4983,7 +4983,7 @@ def test_emit_cached_block_events():
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=num_cached_blocks,
+        blocks=pool.blocks[1 : 1 + num_cached_blocks],
         block_size=block_size,
         kv_cache_group_id=kv_cache_group_id,
     )
@@ -5005,7 +5005,9 @@ def test_emit_cached_block_events():
     assert event.block_hashes == expected_hashes
     # Reused blocks start from block 0, so there is no parent block hash.
     assert event.parent_block_hash is None
-    assert event.token_ids == list(req.all_token_ids[: num_cached_blocks * block_size])
+    # A reuse report names its span by length, not by token ids.
+    assert event.token_ids == []
+    assert event.num_tokens == num_cached_blocks * block_size
     assert event.group_idx == kv_cache_group_id
     assert event.block_size == block_size
     assert event.medium == MEDIUM_GPU
@@ -5032,7 +5034,7 @@ def test_emit_cached_block_events_disabled():
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=3,
+        blocks=pool.blocks[1:4],
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -5058,12 +5060,43 @@ def test_emit_cached_block_events_zero_cached():
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=0,
+        blocks=[],
         block_size=block_size,
         kv_cache_group_id=0,
     )
 
     assert pool.take_events() == []
+
+
+def test_emit_cached_block_events_skips_null_blocks():
+    """A hit's null blocks (a recurrent state's or a window's blocks that are not kept)
+    are not announced: the hashes are the last ones of the span."""
+    block_size = 4
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request(
+        "req_emit_null",
+        prompt_token_ids=list(range(block_size * 4)),
+        block_size=block_size,
+        hash_fn=sha256,
+    )
+
+    pool.emit_cached_block_events(
+        request=req,
+        blocks=[pool.null_block, pool.null_block, pool.blocks[1]],
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+
+    (event,) = pool.take_events()
+    assert event.block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(req.block_hashes[2])
+    ]
+    assert event.num_tokens == 3 * block_size and event.token_ids == []
 
 
 @pytest.mark.parametrize(
@@ -7622,6 +7655,11 @@ def test_full_report_with_dcp_uses_effective_block_size():
         # num_tokens - 1, so only complete prefix blocks are reported.
         assert event.block_hashes == prime_hashes[: len(event.block_hashes)]
         assert len(event.block_hashes) >= 1
+
+    # A request that waits is looked up again at every step: the same hit is not
+    # reported twice.
+    manager.get_computed_blocks(trigger)
+    assert not [e for e in manager.take_events() if isinstance(e, BlockStored)]
 
 
 @pytest.mark.parametrize("prompt_len", [1, 2, 3, 4, 5])
