@@ -11444,3 +11444,146 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def _long_prefill_scheduler(long_prefill_budget: int, with_decode: bool):
+    """Scheduler where one request may already be decoding (`decode`)."""
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        long_prefill_token_threshold=512,
+        long_prefill_budget=long_prefill_budget,
+    )
+
+    def step():
+        output = scheduler.schedule()
+        scheduled = list(output.num_scheduled_tokens)
+        sampled = []
+        for req_id in scheduled:
+            request = scheduler.requests[req_id]
+            done = request.num_computed_tokens >= request.num_tokens
+            sampled.append([0] if done else [])
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=scheduled, sampled_token_ids=sampled)
+        )
+        return output.num_scheduled_tokens
+
+    if with_decode:
+        decode = create_requests(
+            num_requests=1, num_tokens=16, max_tokens=100, req_ids=["decode"]
+        )[0]
+        scheduler.add_request(decode)
+        step()
+        assert not scheduler.running[0].is_prefill_chunk
+    return scheduler, step
+
+
+def _add_prompts(scheduler, prefix: str, num_requests: int, num_tokens: int):
+    for request in create_requests(
+        num_requests=num_requests,
+        num_tokens=num_tokens,
+        max_tokens=100,
+        req_ids=[f"{prefix}{i}" for i in range(num_requests)],
+    ):
+        scheduler.add_request(request)
+
+
+def _tokens(scheduled: dict[str, int], prefix: str) -> int:
+    return sum(n for req_id, n in scheduled.items() if req_id.startswith(prefix))
+
+
+def test_long_prefill_budget_caps_long_prefills_beside_a_decode():
+    scheduler, step = _long_prefill_scheduler(600, with_decode=True)
+    _add_prompts(scheduler, "long", 2, 3000)
+    for _ in range(3):
+        scheduled = step()
+        assert scheduled["decode"] == 1
+        # Waiting pass in the first step, running pass afterwards.
+        assert 0 < _tokens(scheduled, "long") <= 600
+    assert _tokens(scheduled, "long") == 600
+
+
+def test_long_prefill_budget_applies_to_the_running_pass():
+    scheduler, step = _long_prefill_scheduler(600, with_decode=False)
+    _add_prompts(scheduler, "long", 2, 3000)
+    # No decode yet: both long prompts are admitted and prefill, uncapped.
+    assert _tokens(step(), "long") == 1024
+    # A decode arrives; the in-progress long prefills now share the budget.
+    decode = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=100, req_ids=["decode"]
+    )[0]
+    scheduler.add_request(decode)
+    step()
+    scheduled = step()
+    assert scheduled["decode"] == 1
+    assert _tokens(scheduled, "long") <= 600
+
+
+def test_long_prefill_budget_does_not_apply_without_a_decode():
+    scheduler, step = _long_prefill_scheduler(600, with_decode=False)
+    _add_prompts(scheduler, "long", 2, 3000)
+    # Each long request still gets the per-request threshold of 512.
+    assert _tokens(step(), "long") == 1024
+    assert _tokens(step(), "long") == 1024
+
+
+def test_long_prefill_budget_leaves_short_prefills_alone():
+    scheduler, step = _long_prefill_scheduler(600, with_decode=True)
+    _add_prompts(scheduler, "short", 3, 200)
+    _add_prompts(scheduler, "long", 2, 3000)
+    scheduled = step()
+    assert all(scheduled[f"short{i}"] == 200 for i in range(3))
+    assert _tokens(scheduled, "long") == 600
+
+
+def test_long_prefill_budget_off_keeps_per_request_cap_only():
+    scheduler, step = _long_prefill_scheduler(0, with_decode=True)
+    _add_prompts(scheduler, "long", 2, 3000)
+    assert _tokens(step(), "long") == 1024
+
+
+def test_long_prefill_budget_defines_long_without_a_threshold():
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        long_prefill_budget=600,
+    )
+    decode = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=100, req_ids=["decode"]
+    )[0]
+    scheduler.add_request(decode)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["decode"], sampled_token_ids=[[0]])
+    )
+    _add_prompts(scheduler, "short", 1, 500)
+    _add_prompts(scheduler, "long", 1, 3000)
+    scheduled = scheduler.schedule().num_scheduled_tokens
+    assert scheduled["short0"] == 500  # at most the budget: not long
+    assert scheduled["long0"] == 600
+
+
+def test_long_prefill_budget_validation():
+    with pytest.raises(ValueError):
+        SchedulerConfig(long_prefill_budget=-1)
+
+    def validate(alignment: int, budget: int):
+        fake = SimpleNamespace(
+            prefill_chunk_alignment=alignment,
+            max_num_scheduled_tokens=8192,
+            max_num_running_reqs=8,
+            scheduler_config=SimpleNamespace(
+                long_prefill_token_threshold=0,
+                long_prefill_budget=budget,
+                disable_chunked_mm_input=False,
+            ),
+            need_mamba_block_aligned_split=False,
+        )
+        Scheduler._validate_prefill_chunk_alignment(fake)
+
+    validate(alignment=64, budget=0)
+    validate(alignment=64, budget=64)
+    with pytest.raises(ValueError, match="long_prefill_budget"):
+        validate(alignment=64, budget=63)

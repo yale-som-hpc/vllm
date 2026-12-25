@@ -116,6 +116,19 @@ class SchedulerConfig:
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
 
+    long_prefill_budget: int = Field(default=0, ge=0)
+    """Cap on the total prefill tokens that long requests may use in one
+    scheduler step, while at least one running request is decoding. 0
+    disables the cap (default).
+
+    A request is long when the prompt tokens it still has to prefill exceed
+    long_prefill_token_threshold (or exceed this budget if the threshold is
+    0). long_prefill_token_threshold limits each long request separately, so
+    several long prompts together can still fill the whole step; this limits
+    them together, which keeps decode steps short. Short prefills are
+    unaffected. The cap does not apply when no request is decoding. Ignored
+    when chunked prefill is disabled."""
+
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Lower bound on the per-step prefill token limit for pipeline parallelism.
     vLLM computes the limit by dividing the uncached prefill backlog by the
@@ -377,6 +390,7 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
+            "long_prefill_budget",
             "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
@@ -411,6 +425,7 @@ class SchedulerConfig:
             self.disable_chunked_mm_input = True
             self.enable_chunked_prefill = False
             self.long_prefill_token_threshold = 0
+            self.long_prefill_budget = 0
             logger.info(
                 "Encoder-decoder models do not support chunked prefill nor"
                 " prefix caching; disabling both."

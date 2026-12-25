@@ -164,6 +164,12 @@ class Scheduler(SchedulerInterface):
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
+        # Total per-step prefill tokens for long requests while any request is
+        # decoding; rounded down to the prefill chunk alignment so a chunk
+        # ending at the budget stays aligned. 0 disables it.
+        self.long_prefill_budget = 0
+        if self.scheduler_config.enable_chunked_prefill:
+            self.long_prefill_budget = self.scheduler_config.long_prefill_budget
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
@@ -628,6 +634,11 @@ class Scheduler(SchedulerInterface):
                 "long_prefill_token_threshold must be above the prefill chunk "
                 f"alignment ({alignment})."
             )
+        if 0 < config.long_prefill_budget < alignment:
+            raise ValueError(
+                "long_prefill_budget must be at least the prefill chunk "
+                f"alignment ({alignment})."
+            )
         if config.disable_chunked_mm_input:
             raise ValueError(
                 "disable_chunked_mm_input is not supported with a prefill chunk "
@@ -879,6 +890,21 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        # `long_prefill_budget` caps the prefill tokens of long requests
+        # together, but only while a request is decoding; an idle engine lets
+        # long prompts use the whole step.
+        long_prefill_left: int | None = None
+        long_prefill_min_remaining = 0
+        if self.long_prefill_budget > 0 and any(
+            not r.is_prefill_chunk for r in self.running
+        ):
+            alignment = self.prefill_chunk_alignment
+            long_prefill_left = self.long_prefill_budget // alignment * alignment
+            long_prefill_min_remaining = (
+                self.scheduler_config.long_prefill_token_threshold
+                or self.long_prefill_budget
+            )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -916,8 +942,18 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            is_long_prefill = (
+                long_prefill_left is not None
+                and num_new_tokens > long_prefill_min_remaining
+            )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
+            if is_long_prefill:
+                assert long_prefill_left is not None
+                if long_prefill_left <= 0:
+                    req_index += 1
+                    continue
+                num_new_tokens = min(num_new_tokens, long_prefill_left)
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1116,6 +1152,9 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
+            if is_long_prefill:
+                assert long_prefill_left is not None
+                long_prefill_left -= num_new_tokens
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1468,6 +1507,7 @@ class Scheduler(SchedulerInterface):
                 evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
+                is_long_prefill = False
 
                 # SWA bounded replay: recompute the tail of the hit without
                 # rewriting its cached KV. An async load replays once the KV
@@ -1501,6 +1541,20 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    is_long_prefill = (
+                        long_prefill_left is not None
+                        and request.num_tokens - num_computed_tokens
+                        > long_prefill_min_remaining
+                    )
+                    if is_long_prefill:
+                        assert long_prefill_left is not None
+                        if long_prefill_left <= 0:
+                            # Long prefill budget used up: wait for next step.
+                            skip_request(request_queue)
+                            continue
+                        request_token_budget = min(
+                            request_token_budget, long_prefill_left
+                        )
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -1808,6 +1862,9 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
+                if is_long_prefill:
+                    assert long_prefill_left is not None
+                    long_prefill_left -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
