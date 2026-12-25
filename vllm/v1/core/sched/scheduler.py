@@ -3651,9 +3651,11 @@ class Scheduler(SchedulerInterface):
 
     def _interactive_prefill_pending(self) -> bool:
         """Whether a priority <= 0 request is waiting or still prefilling."""
-        return any(r.priority <= 0 for r in self.waiting) or any(
-            r.priority <= 0 and r.is_prefill_chunk for r in self.running
-        )
+        return any(
+            r.priority <= 0
+            for queue in (self.kv_holding_waiting, self.waiting)
+            for r in queue
+        ) or any(r.priority <= 0 and r.is_prefill_chunk for r in self.running)
 
     def _skips_blocked_long(self, request: Request, remaining: int) -> bool:
         """Whether a long request that cannot be scheduled is skipped for this
