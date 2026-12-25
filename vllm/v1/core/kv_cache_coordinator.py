@@ -373,7 +373,10 @@ class KVCacheCoordinator(ABC):
             )
 
     def emit_cached_block_events(
-        self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+        self,
+        request: Request,
+        computed_blocks: tuple[list[KVCacheBlock], ...],
+        num_hit_tokens: int | None = None,
     ) -> None:
         for group_idx, group_blocks in enumerate(computed_blocks):
             if group_blocks:
@@ -383,6 +386,7 @@ class KVCacheCoordinator(ABC):
                     group_blocks,
                     manager.block_size,
                     group_idx,
+                    num_hit_tokens,
                 )
 
     def reset_prefix_cache(self) -> bool:

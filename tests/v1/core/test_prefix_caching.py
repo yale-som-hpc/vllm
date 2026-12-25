@@ -5099,6 +5099,68 @@ def test_emit_cached_block_events_skips_null_blocks():
     assert event.num_tokens == 3 * block_size and event.token_ids == []
 
 
+def test_emit_cached_block_events_reports_a_hit_that_ends_inside_a_block():
+    """A recurrent group's checkpoint (and a partial attention tail) sits at the hit end,
+    a hash-unit boundary inside the group's block. It is keyed by the hash at the hit end,
+    not by the hash of the whole block, and is reported with the hit as its span."""
+    hash_block_size, block_size = 4, 8
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request(
+        "req_emit_tail",
+        prompt_token_ids=list(range(hash_block_size * 6)),  # 24 tokens, 3 blocks of 8
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    convert = kv_cache_utils.maybe_convert_block_hash
+
+    # Recurrent group: a hit of 12 tokens is [null] + [checkpoint] (block 1 holds 8..16).
+    pool.emit_cached_block_events(
+        request=req,
+        blocks=[pool.null_block, pool.blocks[1]],
+        block_size=block_size,
+        kv_cache_group_id=3,
+        num_hit_tokens=12,
+    )
+    (event,) = pool.take_events()
+    assert event.block_hashes == [convert(req.block_hashes[2])]  # the hash at token 12
+    assert event.parent_block_hash is None
+    assert event.num_tokens == 12 and event.token_ids == []
+    assert event.block_size == block_size and event.group_idx == 3
+
+    # Attention group: the full block, then the partial tail as its own event.
+    pool.emit_cached_block_events(
+        request=req,
+        blocks=[pool.blocks[1], pool.blocks[2]],
+        block_size=block_size,
+        kv_cache_group_id=0,
+        num_hit_tokens=12,
+    )
+    full, tail = pool.take_events()
+    assert full.block_hashes == [convert(req.block_hashes[1])]  # the hash at token 8
+    assert full.num_tokens == 8
+    assert tail.block_hashes == [convert(req.block_hashes[2])] and tail.num_tokens == 12
+
+    # A hit on a block boundary is as before.
+    pool.emit_cached_block_events(
+        request=req,
+        blocks=[pool.blocks[1], pool.blocks[2]],
+        block_size=block_size,
+        kv_cache_group_id=0,
+        num_hit_tokens=16,
+    )
+    (event,) = pool.take_events()
+    assert event.block_hashes == [
+        convert(req.block_hashes[1]),
+        convert(req.block_hashes[3]),
+    ]
+    assert event.num_tokens == 16
+
+
 @pytest.mark.parametrize(
     ("lookahead", "num_prompt_tokens", "expected_blocks"),
     [

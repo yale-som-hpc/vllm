@@ -459,7 +459,9 @@ class KVCacheManager:
             request.kv_cache_reported_hit = num_new_computed_tokens
             # The report is advisory: a failure to build it must never stop the engine.
             try:
-                self.coordinator.emit_cached_block_events(request, computed_blocks)
+                self.coordinator.emit_cached_block_events(
+                    request, computed_blocks, num_new_computed_tokens
+                )
             except Exception as e:
                 logger.warning_once(
                     "KV cache hit report failed; not reported: %s", repr(e)[:300]
