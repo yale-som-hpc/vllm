@@ -72,6 +72,9 @@ MIN_SHARE_TENANTS = 4
 BATCH_CAP = 0.20  # of the host tier
 PIN_CAP = 0.40  # of the host tier, held by commit leases; SOM_POOL_PIN_CAP overrides
 PIN_CAP_MIN_SLOTS = 64
+HOLDER_SHARE = (
+    0.5  # of a tenant's share of the lease cap that the gateway's holds may use
+)
 NO_WRITE = -2  # below every end token, -1 (unknown) included
 PIN_REFUSED = (
     -2
@@ -341,7 +344,13 @@ class PoolIndex:
         # Commit leases (the speculative pins the cap governs), by requesting tenant. One
         # entry per lease: (rank, slot) -> the tenants that hold one.
         self.lease_log: dict[tuple[int, int], list[int]] = {}
+        # Leases are counted per distinct (tenant, slot): a slot a tenant holds through two
+        # leases (its engine's and the gateway's, say) costs its share once.
+        self.slot_lessees: dict[int, Counter[int]] = {}
         self.tenant_leased: Counter[int] = Counter()
+        self.holder_leased: Counter[int] = (
+            Counter()
+        )  # distinct slots held by the gateway
         self.nleased = 0
         # Change stream: the server drains `deltas` after every request. None = nobody listens.
         self.seq = 0
@@ -716,15 +725,21 @@ class PoolIndex:
         Leases are speculative (the plan may never load), so they are capped, but a refusal
         costs the request its whole host hit. It is therefore all or nothing and rare: a
         request is refused only while other tenants hold leases and its own tenant has
-        either used its share of the cap or would pass the cap. A tenant with no lease yet
-        is always admitted, whatever the size of its request, and so is anyone alone. A
-        refused READY key comes back MISSING with PIN_REFUSED as its writer.
+        either used its share of the cap or would pass the cap. Only slots the tenant does
+        not already lease count. A tenant with no lease yet is always admitted, whatever the
+        size of its request, and so is anyone alone; the gateway's holds (rank HOLDER) live
+        long, so they have no such exemption and also a cap of their own. A refused READY key
+        comes back MISSING with PIN_REFUSED as its writer.
         """
         tenant = self._owner(owner)[0]
         self.last_seen[tenant] = self.clock()
         slots = [self._best(key) for key in keys]
-        ready = [s for s in slots if s >= 0 and self.phase[s] == READY]
-        refused = not self._lease_admitted(tenant, len(ready))
+        ready = {s for s in slots if s >= 0 and self.phase[s] == READY}
+        new = sum(1 for s in ready if tenant not in self.slot_lessees.get(s, ()))
+        held = sum(1 for s in ready if tenant not in self.lease_log.get((rank, s), ()))
+        refused = not self._lease_admitted(
+            tenant, new, held if rank == HOLDER else None
+        )
         if refused:
             self.counts["pin_cap_refused"] += 1
             self.counts["pin_cap_refused_keys"] += len(ready)
@@ -743,15 +758,21 @@ class PoolIndex:
                 )
         return replies
 
-    def _lease_admitted(self, tenant: int, new: int) -> bool:
+    def _lease_admitted(self, tenant: int, new: int, held: int | None = None) -> bool:
+        """`new`: slots the tenant would lease that it does not lease now. `held`: for the
+        gateway's holds, how many of them it would newly hold itself; None for an engine's."""
         mine = self.tenant_leased[tenant]
-        if new <= 0 or mine == 0 or self.nleased == mine:
+        if new <= 0:
+            return True
+        if held is None and (mine == 0 or self.nleased == mine):
             return True
         limit = self.pin_limit()
-        return (
-            mine + new <= limit // len(self.tenant_leased)
-            and self.nleased + new <= limit
-        )
+        share = limit // (len(self.tenant_leased) + (0 if mine else 1))
+        if held is not None and (
+            self.holder_leased[tenant] + held > int(share * HOLDER_SHARE)
+        ):
+            return False
+        return mine + new <= share and self.nleased + new <= limit
 
     def pin_limit(self) -> int:
         """Most slots that commit leases may hold at once, shared among the tenants holding
@@ -761,11 +782,29 @@ class PoolIndex:
 
     def _lease(self, rank: int, slot: int, tenant: int) -> None:
         self._pin(rank, slot)
-        self.lease_log.setdefault((rank, slot), []).append(tenant)
-        self.tenant_leased[tenant] += 1
-        self.nleased += 1
+        log = self.lease_log.setdefault((rank, slot), [])
+        if rank == HOLDER and tenant not in log:
+            self.holder_leased[tenant] += 1
+        log.append(tenant)
+        lessees = self.slot_lessees.setdefault(slot, Counter())
+        if not lessees[tenant]:
+            self.tenant_leased[tenant] += 1
+            self.nleased += 1
+        lessees[tenant] += 1
 
-    def _forget_lease(self, tenant: int) -> None:
+    def _forget_lease(self, rank: int, slot: int, tenant: int, log: list[int]) -> None:
+        """One lease of `tenant` on the slot ended; `log` is what remains of the rank's."""
+        if rank == HOLDER and tenant not in log:
+            self.holder_leased[tenant] -= 1
+            if not self.holder_leased[tenant]:
+                del self.holder_leased[tenant]
+        lessees = self.slot_lessees[slot]
+        lessees[tenant] -= 1
+        if lessees[tenant]:
+            return
+        del lessees[tenant]
+        if not lessees:
+            del self.slot_lessees[slot]
         self.tenant_leased[tenant] -= 1
         if not self.tenant_leased[tenant]:
             del self.tenant_leased[tenant]
@@ -779,7 +818,8 @@ class PoolIndex:
                 raise RuntimeError(
                     "shared pool: unlease of a slot this rank has not leased"
                 )
-            self._forget_lease(tenants.pop())
+            tenant = tenants.pop()
+            self._forget_lease(rank, slot, tenant, tenants)
             if not tenants:
                 del self.lease_log[(rank, slot)]
             self._unpin(rank, slot)
@@ -1001,8 +1041,10 @@ class PoolIndex:
                 self._free(slot)
 
     def _unpin_all(self, rank: int, slot: int) -> None:
-        for tenant in self.lease_log.pop((rank, slot), ()):
-            self._forget_lease(tenant)
+        remaining = self.lease_log.pop((rank, slot), [])
+        while remaining:
+            tenant = remaining.pop()
+            self._forget_lease(rank, slot, tenant, remaining)
         for _ in range(self.rank_pins[rank][slot]):
             self._unpin(rank, slot)
 
@@ -1140,9 +1182,16 @@ class PoolIndex:
         pinned = [s for s in range(self.slots) if self.pins[s]]
         assert self.npinned == len(pinned)
         assert self.tenant_pinned == Counter(self.tenant[s] for s in pinned)
-        leases = Counter(t for ts in self.lease_log.values() for t in ts)
+        per_slot: dict[int, Counter[int]] = {}
+        for (_, slot), ts in self.lease_log.items():
+            per_slot.setdefault(slot, Counter()).update(ts)
+        assert per_slot == self.slot_lessees
+        leases = Counter(t for lessees in per_slot.values() for t in lessees)
         assert self.tenant_leased == leases
         assert self.nleased == sum(leases.values())
+        assert self.holder_leased == Counter(
+            t for (r, _), ts in self.lease_log.items() if r == HOLDER for t in set(ts)
+        )
         for (rank, slot), tenants in self.lease_log.items():
             assert tenants and len(tenants) <= self.rank_pins[rank][slot]
         writing = sorted(s for g in self.writing_chain.values() for s in g)
@@ -1555,6 +1604,10 @@ class Server:
     ):
         if link.role:
             raise RuntimeError("already attached")
+        if role == "holder" and any(
+            other.role == "holder" for other in self.links.values()
+        ):
+            raise RuntimeError("a lease holder is already attached")
         if role in ("observer", "holder"):
             link.role, link.rank = role, OBSERVER if role == "observer" else HOLDER
             link.sock.setblocking(False)
