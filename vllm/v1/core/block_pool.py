@@ -439,6 +439,19 @@ class BlockPool:
             [] if self.num_hash_lookahead_tokens else None
         )
         curr_mm_idx = 0
+        # A group's hit can run past the hashes resolvable at its block size (a hybrid
+        # model's groups differ in block size); report only the blocks that have a hash.
+        if num_cached_blocks > len(block_hashes):
+            logger.info_once(
+                "SOM_KV_REPORT_TRUNCATED group=%d block_size=%d hash_block_size=%d "
+                "hit_blocks=%d hashed_blocks=%d",
+                kv_cache_group_id,
+                block_size,
+                self.hash_block_size,
+                num_cached_blocks,
+                len(block_hashes),
+            )
+            num_cached_blocks = len(block_hashes)
         for i in range(num_cached_blocks):
             block_start = i * block_size
             block_end = block_start + block_size

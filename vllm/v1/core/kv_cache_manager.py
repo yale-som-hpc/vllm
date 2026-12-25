@@ -457,7 +457,13 @@ class KVCacheManager:
             and request.kv_cache_reported_hit != num_new_computed_tokens
         ):
             request.kv_cache_reported_hit = num_new_computed_tokens
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            # The report is advisory: a failure to build it must never stop the engine.
+            try:
+                self.coordinator.emit_cached_block_events(request, computed_blocks)
+            except Exception as e:
+                logger.warning_once(
+                    "KV cache hit report failed; not reported: %s", repr(e)[:300]
+                )
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
