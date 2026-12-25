@@ -950,10 +950,11 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = long_prefill_token_threshold
             if is_long_prefill:
                 assert long_prefill_left is not None
-                if long_prefill_left <= 0:
+                usable = self._long_prefill_usable(num_new_tokens, long_prefill_left)
+                if usable <= 0:
                     req_index += 1
                     continue
-                num_new_tokens = min(num_new_tokens, long_prefill_left)
+                num_new_tokens = min(num_new_tokens, usable)
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1548,13 +1549,15 @@ class Scheduler(SchedulerInterface):
                     )
                     if is_long_prefill:
                         assert long_prefill_left is not None
-                        if long_prefill_left <= 0:
+                        usable = self._long_prefill_usable(
+                            request.num_tokens - num_computed_tokens, long_prefill_left
+                        )
+                        if usable <= 0:
                             # Long prefill budget used up: wait for next step.
+                            # Skipping, not breaking, lets later short requests in.
                             skip_request(request_queue)
                             continue
-                        request_token_budget = min(
-                            request_token_budget, long_prefill_left
-                        )
+                        request_token_budget = min(request_token_budget, usable)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -3588,6 +3591,19 @@ class Scheduler(SchedulerInterface):
 
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
+
+    def _long_prefill_usable(self, remaining: int, left: int) -> int:
+        """Tokens a long prefill may take from the step's long-prefill budget.
+
+        A chunk that does not finish the prompt must end on the prefill chunk
+        alignment, so the budget left is rounded down to it; otherwise the
+        alignment clip turns a small remainder into a zero-token chunk, which
+        stops the waiting pass and holds back every short request behind it.
+        """
+        if remaining <= left:
+            return remaining
+        alignment = self.prefill_chunk_alignment
+        return left // alignment * alignment if alignment > 1 else left
 
     def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
         scheduler_config = self.scheduler_config
