@@ -5117,11 +5117,17 @@ def test_emit_cached_block_events_reports_a_hit_that_ends_inside_a_block():
         hash_fn=sha256,
     )
     convert = kv_cache_utils.maybe_convert_block_hash
+    # The engine stored the checkpoint (group 3) and the attention tail (group 0) by the
+    # hash at token 12, and the attention blocks by the hash of the whole block.
+    pool.cache_partial_block(req, pool.blocks[3], 12, 3, block_size)
+    pool.cache_partial_block(req, pool.blocks[2], 12, 0, block_size)
+    pool.cache_full_blocks(req, [pool.blocks[1]], 0, 1, block_size, 0)
+    pool.take_events()
 
     # Recurrent group: a hit of 12 tokens is [null] + [checkpoint] (block 1 holds 8..16).
     pool.emit_cached_block_events(
         request=req,
-        blocks=[pool.null_block, pool.blocks[1]],
+        blocks=[pool.null_block, pool.blocks[3]],
         block_size=block_size,
         kv_cache_group_id=3,
         num_hit_tokens=12,
@@ -5159,6 +5165,97 @@ def test_emit_cached_block_events_reports_a_hit_that_ends_inside_a_block():
         convert(req.block_hashes[3]),
     ]
     assert event.num_tokens == 16
+
+
+def test_emit_cached_block_events_reports_only_keys_the_engine_stored():
+    """Full attention is downward-closed: a hit cut inside a block uses the whole cached
+    block, which is keyed by its own hash. No tail event for a key nothing holds (its
+    removal would never come), and the whole block is reported in the main event."""
+    hash_block_size, block_size = 4, 8
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request(
+        "req_emit_phantom",
+        prompt_token_ids=list(range(hash_block_size * 6)),
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    convert = kv_cache_utils.maybe_convert_block_hash
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(req, blocks, 0, 2, block_size, 0)
+    pool.take_events()
+
+    # Hit of 12 tokens inside whole block 1 (8..16): nothing is keyed at token 12.
+    pool.emit_cached_block_events(
+        request=req, blocks=blocks, block_size=block_size,
+        kv_cache_group_id=0, num_hit_tokens=12,
+    )  # fmt: skip
+    (event,) = pool.take_events()
+    assert event.block_hashes == [
+        convert(req.block_hashes[1]),
+        convert(req.block_hashes[3]),
+    ]
+    assert event.num_tokens == 16  # the whole block, not a tail at 12
+
+    # A block that holds neither key reports nothing for itself.
+    stray = pool.get_new_blocks(1)[0]
+    pool.emit_cached_block_events(
+        request=req, blocks=[blocks[0], stray], block_size=block_size,
+        kv_cache_group_id=0, num_hit_tokens=12,
+    )  # fmt: skip
+    (event,) = pool.take_events()
+    assert event.block_hashes == [convert(req.block_hashes[1])]
+    assert event.num_tokens == 8
+
+
+def test_store_time_checkpoints_are_placeable_events():
+    """A recurrent state stored by a request is reported at once, in the shape of a hit
+    tail (one hash, no parent, the span = the prefix, the group's block size), so a
+    consumer holds it before the next turn is placed."""
+    hash_block_size, block_size = 4, 8
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request(
+        "req_store_events",
+        prompt_token_ids=list(range(hash_block_size * 6)),
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    convert = kv_cache_utils.maybe_convert_block_hash
+    blocks = pool.get_new_blocks(3)
+
+    # Decode-resume / lattice state store: block 2 (tokens 16..24), blocks before not kept.
+    pool.cache_full_blocks(
+        req, [pool.null_block, pool.null_block, blocks[2]], 2, 3, block_size, 3,
+        placeable=True,
+    )  # fmt: skip
+    (event,) = pool.take_events()
+    assert event.block_hashes == [convert(req.block_hashes[5])]
+    assert event.parent_block_hash is None
+    assert event.num_tokens == 24 and event.token_ids == []
+    assert event.block_size == block_size and event.group_idx == 3
+
+    # A prefill checkpoint inside a block.
+    pool.cache_partial_block(req, blocks[0], 12, 3, block_size)
+    (event,) = pool.take_events()
+    assert event.block_hashes == [convert(req.block_hashes[2])]
+    assert event.parent_block_hash is None
+    assert event.num_tokens == 12 and event.token_ids == []
+    assert event.block_size == block_size
+
+    # Its eviction clears it.
+    pool.free_blocks([blocks[0]])
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    removed = [e for e in pool.take_events() if isinstance(e, BlockRemoved)]
+    assert [convert(req.block_hashes[2])] in [e.block_hashes for e in removed]
 
 
 @pytest.mark.parametrize(

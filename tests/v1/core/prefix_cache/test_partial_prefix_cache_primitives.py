@@ -166,11 +166,11 @@ def test_cache_partial_block_kv_cache_events():
     assert stored_event.block_hashes == [
         kv_cache_utils.maybe_convert_block_hash(req.block_hashes[1])
     ]
-    assert stored_event.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
-        req.block_hashes[0]
-    )
-    assert stored_event.token_ids == req.all_token_ids[hash_block_size:]
-    assert stored_event.block_size == 4
+    # Placeable without the parent: one hash, no parent, the span is the prefix.
+    assert stored_event.parent_block_hash is None
+    assert stored_event.token_ids == []
+    assert stored_event.num_tokens == hash_block_size * 2
+    assert stored_event.block_size == block_size
     assert stored_event.group_idx == kv_cache_group_id
     assert stored_event.session_id == "agent-session-partial"
 
@@ -296,11 +296,10 @@ def test_partial_block_replacement_emits_remove_then_store_events():
     assert stored_event.block_hashes == [
         kv_cache_utils.maybe_convert_block_hash(partial_hash_10)
     ]
-    assert stored_event.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
-        boundary_hash(req, hash_block_size, 8)
-    )
-    assert stored_event.token_ids == req.all_token_ids[8:10]
-    assert stored_event.block_size == hash_block_size
+    assert stored_event.parent_block_hash is None
+    assert stored_event.token_ids == []
+    assert stored_event.num_tokens == 10
+    assert stored_event.block_size == block_size
     assert stored_event.group_idx == kv_cache_group_id
     assert pool.get_cached_block(partial_hash_8, [kv_cache_group_id]) is None
     assert pool.get_cached_block(partial_hash_10, [kv_cache_group_id]) == [blocks[1]]

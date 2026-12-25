@@ -225,6 +225,7 @@ class BlockPool:
         kv_cache_group_id: int,
         block_mask: list[bool] | None = None,
         materialized: bool = False,
+        placeable: bool = False,
     ) -> None:
         """Cache a list of full blocks for prefix caching.
         This function takes a list of blocks that will have their block hash
@@ -253,6 +254,11 @@ class BlockPool:
                 bytes on device from an earlier step (e.g. decode states cached
                 on free) and do not need to be treated as unmaterialized in the
                 current step.
+            placeable: Report each stored block as an event of its own in the shape of a
+                hit's tail (one hash, no parent, span = the prefix to the block's end),
+                not as a run whose parent a consumer may not hold. For a recurrent
+                group, which stores sparse states, so a consumer learns each state when
+                it is stored.
 
         """
         if num_cached_blocks >= num_full_blocks:
@@ -298,8 +304,34 @@ class BlockPool:
                 self._unmaterialized_block_ids.add(blk.block_id)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
+                if placeable:
+                    self.kv_event_queue.append(
+                        self._build_block_stored_event(
+                            request,
+                            block_hashes=[new_hashes[-1]],
+                            parent_block_hash=None,
+                            start_token_idx=0,
+                            end_token_idx=num_hash_tokens,
+                            block_size=block_size,
+                            kv_cache_group_id=kv_cache_group_id,
+                            extra_keys_list=[
+                                self.generate_event_extra_keys(
+                                    request,
+                                    num_hash_tokens - block_size,
+                                    num_hash_tokens,
+                                    0,
+                                )[0]
+                            ],
+                            lookahead_token_ids=(
+                                [self.get_lookahead_token_ids(request, num_hash_tokens)]
+                                if self.num_hash_lookahead_tokens
+                                else None
+                            ),
+                            report_tokens=True,
+                        )
+                    )
 
-        if self.enable_kv_cache_events:
+        if self.enable_kv_cache_events and not placeable:
             if num_cached_blocks == 0:
                 parent_block_hash: ExternalBlockHash | None = None
             else:
@@ -435,23 +467,51 @@ class BlockPool:
         if not self.enable_kv_cache_events or num_cached_blocks == 0:
             return
 
-        tail_hash: ExternalBlockHash | None = None
-        if num_hit_tokens is not None and num_hit_tokens % block_size:
-            # The hit ends inside the last block. That block's key is not the hash of a
-            # whole block (the request may run on past it) but the hash at the hit end.
-            num_full_blocks = num_hit_tokens // block_size
-            end_hash_idx = num_hit_tokens // self.hash_block_size - 1
-            if (
-                num_cached_blocks == num_full_blocks + 1
-                and not blocks[-1].is_null
-                and 0 <= end_hash_idx < len(request.block_hashes)
-            ):
-                tail_hash = maybe_convert_block_hash(request.block_hashes[end_hash_idx])
-            num_cached_blocks = min(num_cached_blocks, num_full_blocks)
-
         block_hashes = resolve_block_hashes(
             request.block_hashes, self.hash_block_size, block_size
         )
+        tail_hash: ExternalBlockHash | None = None
+        if num_hit_tokens is not None and num_hit_tokens % block_size:
+            # The hit ends inside the last block. If the engine keyed that block by the
+            # hash at the hit end (a recurrent checkpoint, a partial attention tail), report
+            # that key. If the block is a whole cached block (full attention is
+            # downward-closed, so a hit cut inside it still uses it), report it whole.
+            # Else it holds nothing a later removal could clear: report nothing for it.
+            num_full_blocks = num_hit_tokens // block_size
+            end_hash_idx = num_hit_tokens // self.hash_block_size - 1
+            last = blocks[-1]
+            if (
+                num_cached_blocks == num_full_blocks + 1
+                and not last.is_null
+                and 0 <= end_hash_idx < len(request.block_hashes)
+            ):
+                tail_key = make_block_hash_with_group_id(
+                    request.block_hashes[end_hash_idx], kv_cache_group_id
+                )
+                whole = False
+                if num_full_blocks < len(block_hashes):
+                    whole_key = make_block_hash_with_group_id(
+                        block_hashes[num_full_blocks], kv_cache_group_id
+                    )
+                    whole = (
+                        last.block_hash == whole_key
+                        or self.cached_block_hash_to_block.contain(
+                            whole_key, last.block_id
+                        )
+                    )
+                if last.block_hash == tail_key or (
+                    self.cached_block_hash_to_block.contain(tail_key, last.block_id)
+                ):
+                    tail_hash = maybe_convert_block_hash(
+                        request.block_hashes[end_hash_idx]
+                    )
+                    num_cached_blocks = num_full_blocks
+                elif whole:
+                    pass  # reported whole in the main event
+                else:
+                    num_cached_blocks = num_full_blocks
+            else:
+                num_cached_blocks = min(num_cached_blocks, num_full_blocks)
 
         # Collect external hashes and extra_keys for cached blocks.
         cached_hashes: list[ExternalBlockHash] = []
@@ -613,13 +673,8 @@ class BlockPool:
         if newly_populated:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events and not already_cached:
-            parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
+            _, block_start = self._get_partial_block_parent_hash_and_start(
                 request, num_tokens
-            )
-            parent_block_hash = (
-                maybe_convert_block_hash(parent_hash)
-                if parent_hash is not None
-                else None
             )
             block_end = num_tokens
             curr_mm_idx = 0
@@ -633,27 +688,25 @@ class BlockPool:
             extra_keys, _ = self.generate_event_extra_keys(
                 request, block_start, block_end, curr_mm_idx
             )
+            # The shape of a hit's tail: one hash, no parent, the span is the prefix up to
+            # `num_tokens`. A consumer places it at `num_tokens` without knowing the parent
+            # (a hash unit before, which no group need hold).
             self.kv_event_queue.append(
-                BlockStored(
+                self._build_block_stored_event(
+                    request,
                     block_hashes=[maybe_convert_block_hash(block_hash)],
-                    parent_block_hash=parent_block_hash,
-                    token_ids=request.all_token_ids[block_start:block_end],
-                    block_size=block_end - block_start,
-                    lora_id=request.lora_request.adapter_id
-                    if request.lora_request
-                    else None,
-                    medium=self.medium,
-                    lora_name=request.lora_request.name
-                    if request.lora_request
-                    else None,
-                    extra_keys=to_event_extra_keys([extra_keys]),
-                    group_idx=kv_cache_group_id,
-                    session_id=request.session_id,
-                    lookahead_token_ids=[
-                        self.get_lookahead_token_ids(request, block_end)
-                    ]
-                    if self.num_hash_lookahead_tokens
-                    else None,
+                    parent_block_hash=None,
+                    start_token_idx=0,
+                    end_token_idx=num_tokens,
+                    block_size=block_size,
+                    kv_cache_group_id=kv_cache_group_id,
+                    extra_keys_list=[extra_keys],
+                    lookahead_token_ids=(
+                        [self.get_lookahead_token_ids(request, block_end)]
+                        if self.num_hash_lookahead_tokens
+                        else None
+                    ),
+                    report_tokens=True,
                 )
             )
         return block_hash_with_group_id

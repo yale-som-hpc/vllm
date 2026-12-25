@@ -63,6 +63,10 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Recurrent groups store sparse states: each is reported as an event of its own that a
+    # consumer can place without holding the parent (see `BlockPool.cache_full_blocks`).
+    reports_states: ClassVar[bool] = False
+
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -684,6 +688,7 @@ class SingleTypeKVCacheManager(ABC):
             block_size=self.block_size,
             kv_cache_group_id=self.kv_cache_group_id,
             block_mask=block_mask,
+            placeable=self.reports_states,
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks
@@ -2070,6 +2075,8 @@ class MambaManager(SingleTypeKVCacheManager):
         `req_to_blocks` so `req_to_blocks[i]` never aliases another block's state.
     """
 
+    reports_states: ClassVar[bool] = True
+
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
@@ -2905,6 +2912,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     block_size=self.block_size,
                     kv_cache_group_id=self.kv_cache_group_id,
                     materialized=True,
+                    placeable=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
 
