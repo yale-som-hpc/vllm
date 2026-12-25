@@ -27,8 +27,10 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def _request(rid: str, hint: bool) -> SimpleNamespace:
-    return SimpleNamespace(request_id=rid, evict_early=hint)
+def _request(rid: str, hint: bool, reused=()) -> SimpleNamespace:
+    return SimpleNamespace(
+        request_id=rid, evict_early=hint, reused_block_ids=set(reused)
+    )
 
 
 class _Harness:
@@ -202,3 +204,67 @@ def test_request_reads_hint(extra_args, expected):
         pooling_params=None,
     )
     assert request.evict_early is expected
+
+
+def _prefix_hit_scenario(h):
+    """'other' computed a prefix and freed it normally; 'hinted' reuses it and
+    computes two more blocks of its own."""
+    prefix = h.allocate("other", 3, "x")
+    h.block_pool.free_blocks(reversed(prefix))
+    h.block_pool.touch(prefix)  # prefix-cache hit by the hinted request
+    own = h.allocate("hinted", 2, "own")
+    h.owned["hinted"] = prefix + own
+    return prefix, own
+
+
+@pytest.mark.parametrize("policy", _policies(), ids=["disabled", "cohort"])
+def test_hinted_request_demotes_only_blocks_it_computed(policy):
+    h = _Harness()
+    prefix, own = _prefix_hit_scenario(h)
+    reused = {b.block_id for b in prefix}
+    policy.release(h, _request("hinted", True, reused))
+
+    ids = h.free_order()
+    own_ids = [b.block_id for b in reversed(own)]
+    prefix_ids = [b.block_id for b in reversed(prefix)]
+    # Own blocks sit in the middle tier; the shared prefix keeps normal LRU
+    # position at the tail, behind them.
+    assert ids[-5:] == own_ids + prefix_ids
+
+    n_uncached = len(ids) - 5
+    got = {b.block_id for b in h.block_pool.get_new_blocks(n_uncached + 2)}
+    assert set(own_ids) <= got
+    assert not got & set(prefix_ids)
+    assert all(b.block_hash is not None for b in prefix)
+
+
+def test_deferred_free_skips_reused_blocks(monkeypatch):
+    for policy in _policies():
+        h = _Harness()
+        prefix, own = _prefix_hit_scenario(h)
+        monkeypatch.setattr(kv_cache_manager, "policy", policy)
+        manager = SimpleNamespace(
+            block_pool=h.block_pool,
+            coordinator=SimpleNamespace(
+                pop_blocks_for_free=lambda r: list(reversed(h.owned[r.request_id]))
+            ),
+        )
+        request = _request("hinted", True, {b.block_id for b in prefix})
+        popped = KVCacheManager.pop_blocks_for_free(manager, request)
+        assert isinstance(popped, Deferred)
+        KVCacheManager.free_blocks(manager, popped)
+        ids = h.free_order()
+        assert ids[-5:] == [b.block_id for b in (*reversed(own), *reversed(prefix))]
+
+
+def test_hinted_release_does_not_log_but_cohort_release_does(capsys):
+    h = _Harness()
+    h.allocate("hinted", 2, "h")
+    Cohort(budget=1 << 20, minimum=65536).release(h, _request("hinted", True))
+    assert "SOM_COHORT" not in capsys.readouterr().out
+
+    cohort = Cohort(budget=1 << 20, minimum=65536)
+    cohort.pending["c"] = True
+    h.allocate("c", 2, "c")
+    cohort.release(h, _request("c", False))
+    assert "SOM_COHORT" in capsys.readouterr().out

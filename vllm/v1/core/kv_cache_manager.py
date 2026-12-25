@@ -769,6 +769,14 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            if evicts_early(request):
+                # Remember prefix-cache hits: they are not this request's own.
+                request.reused_block_ids.update(
+                    block.block_id
+                    for group in new_computed_block_list
+                    for block in group
+                    if not block.is_null
+                )
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -857,8 +865,13 @@ class KVCacheManager:
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
         blocks = self.coordinator.pop_blocks_for_free(request)
-        hinted = policy.pending.get(request.request_id) or evicts_early(request)
-        return Deferred(blocks) if hinted else blocks
+        cohort = policy.pending.get(request.request_id)
+        hinted = evicts_early(request)
+        if not (cohort or hinted):
+            return blocks
+        # Hinted-only: never demote prefix-cache hits; stay quiet in the log.
+        reused = request.reused_block_ids if hinted and not cohort else frozenset()
+        return Deferred(blocks, reused=reused, quiet=not cohort)
 
     def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Return previously popped or retained blocks to the block pool."""

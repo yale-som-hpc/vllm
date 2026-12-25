@@ -116,6 +116,8 @@ class Request:
         self.mrope_position_delta: int | None = None
         # Per-request hint: evict this request's freed blocks early.
         self.evict_early = False
+        # Block ids this request took from the prefix cache (hinted requests).
+        self.reused_block_ids: set[int] = set()
 
         if pooling_params is not None:
             # Pooling models.

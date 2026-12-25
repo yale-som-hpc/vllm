@@ -68,21 +68,29 @@ class Cohort:
     def release(self, manager, request):
         # Only release via upstream's normal lifetime machinery. Save object
         # references (never the KV payload) to reorder after dropping our refs.
-        if not (self.pending.get(request.request_id, False) or evicts_early(request)):
+        cohort = self.pending.get(request.request_id, False)
+        hinted = evicts_early(request)
+        if not (cohort or hinted):
             manager.coordinator.free(request)
             return
-        groups = manager.get_blocks(request.request_id).blocks
-        blocks = [b for group in groups for b in reversed(group) if not b.is_null]
+        # A hinted request demotes only blocks it computed, never prefix-cache
+        # hits that other conversations may still want.
+        skip = request.reused_block_ids if hinted and not cohort else ()
+        blocks = _computed_blocks(manager, request, skip)
         manager.coordinator.free(request)
-        self.demote(manager, blocks)
+        self.demote(manager, blocks, quiet=not cohort)
 
     def protected(self, block):
         return False
 
-    def demote(self, manager, blocks):
+    def demote(self, manager, blocks, quiet=False):
+        quiet = quiet or getattr(blocks, "quiet", False)
+        reused = getattr(blocks, "reused", ())
         pools = defaultdict(dict)
         for block in blocks:
             if block.is_null or block.ref_cnt or block.block_hash is None:
+                continue
+            if block.block_id in reused:
                 continue
             if self.protected(block):
                 self.counts["preserved"] += 1
@@ -93,9 +101,11 @@ class Cohort:
         for pool, unique in pools.items():
             pool.deprioritize_blocks(unique.values())
             self.counts["reordered"] += len(unique)
-        print(
-            "SOM_COHORT " + json.dumps(dict(self.counts, tokens=self.used)), flush=True
-        )
+        if not quiet:
+            print(
+                "SOM_COHORT " + json.dumps(dict(self.counts, tokens=self.used)),
+                flush=True,
+            )
 
 
 class BranchCohort(Cohort):
@@ -143,7 +153,27 @@ def evicts_early(request):
 
 
 class Deferred(list):
-    """Keep priority with a deferred release, even after request retirement."""
+    """Keep priority with a deferred release, even after request retirement.
+
+    `reused` holds ids of blocks the request took from the prefix cache; a
+    hinted request never demotes those. `quiet` suppresses cohort logging for
+    a release that was only hinted.
+    """
+
+    def __init__(self, blocks=(), reused=frozenset(), quiet=False):
+        super().__init__(blocks)
+        self.reused = reused
+        self.quiet = quiet
+
+
+def _computed_blocks(manager, request, skip):
+    groups = manager.get_blocks(request.request_id).blocks
+    return [
+        b
+        for group in groups
+        for b in reversed(group)
+        if not b.is_null and b.block_id not in skip
+    ]
 
 
 class Disabled:
@@ -164,15 +194,17 @@ class Disabled:
         if not evicts_early(request):
             manager.coordinator.free(request)
             return
-        groups = manager.get_blocks(request.request_id).blocks
-        blocks = [b for group in groups for b in reversed(group) if not b.is_null]
+        blocks = _computed_blocks(manager, request, request.reused_block_ids)
         manager.coordinator.free(request)
         self.demote(manager, blocks)
 
     def demote(self, manager, blocks):
+        reused = getattr(blocks, "reused", ())
         pools = defaultdict(dict)
         for block in blocks:
             if block.is_null or block.ref_cnt or block.block_hash is None:
+                continue
+            if block.block_id in reused:
                 continue
             pool = block.pool() if block.pool is not None else manager.block_pool
             if pool is not None:

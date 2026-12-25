@@ -8382,3 +8382,55 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+def test_som_evict_early_demotes_only_computed_blocks(monkeypatch):
+    """A hinted request frees its own blocks early but leaves a prefix-cache
+    hit (another request's warm prefix) in normal LRU order."""
+    import vllm.v1.core.kv_cache_manager as kv_cache_manager_module
+    from vllm.v1.core.som_cohort import Disabled
+
+    monkeypatch.setattr(kv_cache_manager_module, "policy", Disabled())
+    block_size = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, 12),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prefix = [i for i in range(3) for _ in range(16)]
+
+    def run(rid, suffix, hint):
+        params = SamplingParams(
+            max_tokens=4, extra_args={"som_evict_early": 1} if hint else None
+        )
+        req = make_request(
+            rid, prefix + suffix, block_size, sha256, sampling_params=params
+        )
+        computed, num_computed, _ = manager.get_computed_blocks(req)
+        n = len(prefix) + len(suffix)
+        assert manager.allocate_slots(req, n - num_computed, num_computed, computed)
+        return req
+
+    warm = run("warm", [7] * 32, hint=False)
+    warm_ids = manager.get_block_ids("warm")[0]
+    manager.free(warm)
+    hinted = run("hinted", [9] * 32, hint=True)
+    hinted_ids = manager.get_block_ids("hinted")[0]
+    assert hinted_ids[:3] == warm_ids[:3]  # prefix reused
+    assert hinted.evict_early and hinted.reused_block_ids == set(warm_ids[:3])
+    manager.free(hinted)
+
+    queue = [b.block_id for b in manager.block_pool.free_block_queue.get_all_free_blocks()]
+    own = set(hinted_ids[3:])
+    # Hinted request's own blocks come out before the shared prefix.
+    last_own = max(queue.index(i) for i in own)
+    first_prefix = min(queue.index(i) for i in warm_ids[:3])
+    assert last_own < first_prefix
+    # ...and the prefix was not demoted ahead of the blocks the other request
+    # freed normally earlier (it was freed later, so it stays behind them).
+    assert all(queue.index(i) < first_prefix for i in warm_ids[3:])
+    # The shared prefix is still a cache hit.
+    nxt = make_request("next", prefix + [5] * 16, block_size, sha256)
+    _, num_computed, _ = manager.get_computed_blocks(nxt)
+    assert num_computed == len(prefix)
