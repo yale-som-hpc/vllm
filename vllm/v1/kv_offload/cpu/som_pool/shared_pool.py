@@ -31,7 +31,12 @@ import json
 from collections import Counter
 from time import monotonic
 
-from vllm.v1.kv_offload.cpu.som_pool.pool_owner import MISSING, READY, PoolClient
+from vllm.v1.kv_offload.cpu.som_pool.pool_owner import (
+    MISSING,
+    PIN_REFUSED,
+    READY,
+    PoolClient,
+)
 from vllm.v1.kv_offload.cpu.som_pool.pool_trace import PoolTrace
 from vllm.v1.kv_offload.base import LookupResult, OffloadingEvent
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
@@ -41,6 +46,25 @@ from vllm.v1.kv_offload.cpu.retention import RetentionLeases
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 REPORT_SECONDS = 0.5
+UNATTRIBUTED_OWNER = [0, 0, 0]  # tenant, class, conversation tag
+
+
+def request_owner(req_context) -> list[int]:
+    """[tenant, class, conversation tag] the gateway sent in kv_transfer_params["som_cache"].
+
+    The gateway maps its salted tenant id to a small integer and never sends the id itself.
+    A request without a well-formed tag (a client of the engine that is not the gateway, an
+    older gateway) belongs to the shared unattributed tenant 0.
+    """
+    params = getattr(req_context, "kv_transfer_params", None)
+    tag = params.get("som_cache") if isinstance(params, dict) else None
+    if (
+        isinstance(tag, list)
+        and len(tag) == 3
+        and all(type(v) is int and v >= 0 for v in tag)
+    ):
+        return list(tag)
+    return list(UNATTRIBUTED_OWNER)
 
 
 class SharedPoolPolicy(CachePolicy):
@@ -67,6 +91,10 @@ class SharedPoolPolicy(CachePolicy):
         self.cache: dict[bytes, tuple[int, int, int, int]] = {}
         self.writers: dict[bytes, int] = {}  # rank that wrote each looked-up block
         self.touching = False
+        # Who is storing right now (set around one prepare_store): the owner records it on
+        # the slots it allocates and uses it to pick whom to evict.
+        self.owner: list[int] = list(UNATTRIBUTED_OWNER)
+        self.positions: dict[bytes, int] = {}
 
     def held(self, key: bytes) -> bool:
         return (
@@ -160,7 +188,7 @@ class SharedPoolPolicy(CachePolicy):
         self.call(["quarantine", chunk.chunk_id, key, self.gens.pop(key, -1)])
 
     def evict(self, n: int, protected: set[bytes]):
-        (taken,) = self.call(["evict", n, list(protected)])
+        (taken,) = self.call(["evict", n, list(protected), self.owner])
         if taken is None:
             return None
         evicted = []
@@ -203,7 +231,7 @@ class SharedPoolPolicy(CachePolicy):
         if None not in positions:
             keys = [key for _, key in sorted(zip(positions, keys), key=lambda p: p[0])]
         # Later positions first, so a request's head is the last to be evicted.
-        self.call(["touch", keys[::-1]])
+        self.call(["touch", keys[::-1], request_owner(req_context)])
         if len(self.chunks) > 2 * self.cache_capacity + 1024:
             self.chunks = {k: c for k, c in self.chunks.items() if self.held(k)}
             self.gens = {k: g for k, g in self.gens.items() if k in self.chunks}
@@ -275,11 +303,12 @@ class SharedPoolManager(CPUOffloadingManager):
         ]
         leftover = self._reserved[: len(self._reserved) - len(take)]
         self._reserved.clear()
-        ops = [["alloc", list(keys), take, []]]
+        policy = self._policy
+        positions = [policy.positions.get(key, -1) for key in keys]
+        ops = [["alloc", list(keys), take, [], policy.owner, positions]]
         if leftover:
             ops.append(["release", leftover])
-        slots, gens, evicted = self._policy.call(*ops)[0]
-        policy = self._policy
+        slots, gens, evicted = policy.call(*ops)[0]
         for key in evicted:  # whole chunks the owner had to evict to find room
             policy.chunks.pop(key, None)
             policy.gens.pop(key, None)
@@ -318,11 +347,18 @@ class SharedPoolManager(CPUOffloadingManager):
     def _prepare_store(self, keys, req_context, **kwargs):
         self._release_reserved()
         keys = list(keys)
-        self._policy.prefetch(keys)
+        policy = self._policy
+        policy.prefetch(keys)
+        policy.owner = request_owner(req_context)
+        position = getattr(req_context, "get_offload_key_position", None)
+        policy.positions = {} if position is None else {k: position(k) for k in keys}
+        policy.positions = {k: p for k, p in policy.positions.items() if p is not None}
         try:
             return super()._prepare_store(keys, req_context, **kwargs)
         finally:
-            self._policy.cache.clear()
+            policy.cache.clear()
+            policy.owner = list(UNATTRIBUTED_OWNER)
+            policy.positions = {}
 
     def _complete_store(self, keys, req_context, success=True):
         if success:
@@ -399,7 +435,7 @@ class SharedPoolManager(CPUOffloadingManager):
                 if self._policy.leased[key] <= 0:
                     del self._policy.leased[key]
         if slots:
-            self._policy.call(["unpin", slots])
+            self._policy.call(["unlease", slots])
 
     def commit_hits(self, keys, req_context):
         keys = list(dict.fromkeys(keys))
@@ -431,17 +467,26 @@ class SharedPoolManager(CPUOffloadingManager):
         old = self._leases.pop(req_id, {})
         for key in old:
             self._policy.leased[key] -= 1
-        ops = [["unpin", list(old.values())]] if old else []
-        ops += [["lease", key] for key in keys]
-        found = self._policy.call(*ops)[1 if old else 0 :]
+        ops = [["unlease", list(old.values())]] if old else []
+        ops.append(["lease_many", keys, request_owner(req_context)])
+        found = self._policy.call(*ops)[-1]
         taken = {
             key: slot for key, (phase, slot, *_) in zip(keys, found) if phase == READY
         }
         if any(phase == MISSING for phase, *_ in found):
-            stats["commit_refused_evicted"] += 1  # the peer evicted it since lookup
+            # Refused by the lease cap (the owner leased nothing) or evicted by the peer
+            # since the lookup (what was leased is released again).
+            capped = any(writer == PIN_REFUSED for *_, writer in found)
+            stats["commit_refused_pin_cap" if capped else "commit_refused_evicted"] += 1
             if taken:
-                self._policy.call(["unpin", list(taken.values())])
-            self._trace_commit(req_id, "refused_evicted", len(keys), 0, 0)
+                self._policy.call(["unlease", list(taken.values())])
+            self._trace_commit(
+                req_id,
+                "refused_pin_cap" if capped else "refused_evicted",
+                len(keys),
+                0,
+                0,
+            )
             return None
         stats["commit_ok"] += 1
         stats["commit_pending_keys"] += len(keys) - len(taken)
@@ -477,7 +522,7 @@ class SharedPoolManager(CPUOffloadingManager):
         used = [key for key in keys if key in lease]
         if used:
             # After the pins: a slot is never unpinned before its load pin is held.
-            ops.append(["unpin", [lease[key] for key in used]])
+            ops.append(["unlease", [lease[key] for key in used]])
         if ops:
             results = policy.call(*ops)
             for key, (slot, gen) in zip(need, results):

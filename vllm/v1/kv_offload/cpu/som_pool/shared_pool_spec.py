@@ -74,7 +74,8 @@ class SharedPoolSpec(CPUOffloadingSpec):
 
     def get_manager(self, offloading_parent=None):
         if self._manager is None:
-            groups = 1 + max(g.group_id for g in self.config.groups)
+            ids = [g.group_id for g in self.config.groups]
+            groups = 1 + max(ids)
             client = PoolClient(
                 self.owner_socket,
                 "sched",
@@ -82,6 +83,7 @@ class SharedPoolSpec(CPUOffloadingSpec):
                 width=self.row_bytes,
                 layout=fingerprint(layout_parts(self.config, self.row_bytes, "pool")),
                 groups=groups,
+                **self.group_report(),
             )
             if client.info["slots"] != self.num_chunks:
                 raise ValueError("shared index disagrees with the offload sizing")
@@ -93,6 +95,24 @@ class SharedPoolSpec(CPUOffloadingSpec):
                 **self._cpu_manager_kwargs(),
             )
         return self._manager
+
+    def group_report(self) -> dict:
+        """What the owner needs to tell the gateway which blocks make a restorable prefix:
+        the KV groups the engines really offload (the config lists only those; ids keep the
+        model's numbering, so there are gaps where a group is not offloaded), those of them
+        stored only for the tail of a request (sliding window), and the tokens one chunk
+        covers (0 when groups differ, and the gateway infers it)."""
+        groups = self.config.groups
+        tokens = {g.tokens_per_block * self.blocks_per_chunk for g in groups}
+        return dict(
+            group_ids=[g.group_id for g in groups],
+            tail_groups=[
+                g.group_id
+                for g in groups
+                if getattr(g, "sliding_window_size_in_chunks", None) is not None
+            ],
+            chunk_tokens=tokens.pop() if len(tokens) == 1 else 0,
+        )
 
     def layout_report(self, kv_caches) -> dict:
         """Bytes each KV group's chunk really uses of the row it occupies."""

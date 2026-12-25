@@ -80,6 +80,14 @@ A deployment must provide three things outside vLLM. Set
 
 Runtime dependencies beyond stock vLLM: `numpy`, `msgspec`, `lz4`, `blake3`.
 
+Cache-aware pool (tenant fairness and residency events): a request's
+`kv_transfer_params["som_cache"] = [tenant, class, conversation]` (integers; the gateway adds it) is
+read by `SharedPoolManager` and sent to the owner with `alloc`, `evict`, `lease_many` and `touch`,
+which record who owns each slot and evict by fair share; without it a request is tenant 0. The
+owner also serves a change stream on `<pool socket minus .sock>.events.sock`, and caps commit
+leases at `SOM_POOL_PIN_CAP` (default 0.40) of the tier, shared among tenants. The engine side
+needs no new setting.
+
 ## Reference configuration
 
 Environment: `SOM_DENSE_FP8=qkvz,attn SOM_DRAFT_FP8=mlp SOM_LMHEAD_FP8=draft
