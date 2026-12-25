@@ -893,17 +893,23 @@ class Scheduler(SchedulerInterface):
         # `long_prefill_budget` caps the prefill tokens of long requests
         # together, but only while a request is decoding; an idle engine lets
         # long prompts use the whole step.
+        # It also applies while a short request is waiting: otherwise a running
+        # long prefill takes the whole step budget and the waiting pass stops
+        # before reaching it, so short requests wait for long prompts to finish.
         long_prefill_left: int | None = None
-        long_prefill_min_remaining = 0
-        if self.long_prefill_budget > 0 and any(
-            not r.is_prefill_chunk for r in self.running
+        long_prefill_min_remaining = (
+            self.scheduler_config.long_prefill_token_threshold
+            or self.long_prefill_budget
+        )
+        if self.long_prefill_budget > 0 and (
+            any(not r.is_prefill_chunk for r in self.running)
+            or any(
+                r.num_tokens - r.num_computed_tokens <= long_prefill_min_remaining
+                for r in self.waiting
+            )
         ):
             alignment = self.prefill_chunk_alignment
             long_prefill_left = self.long_prefill_budget // alignment * alignment
-            long_prefill_min_remaining = (
-                self.scheduler_config.long_prefill_token_threshold
-                or self.long_prefill_budget
-            )
 
         # First, schedule the RUNNING requests.
         req_index = 0
