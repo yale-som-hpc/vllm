@@ -11685,6 +11685,84 @@ def test_priority_budget_does_not_count_bulk_decodes():
     assert scheduled["blk0"] == 600
 
 
+def _decoding_chat_scheduler(long_prefill_budget: int, decode_budget: int):
+    """Priority scheduler with one interactive request (chat0) in decode."""
+    scheduler, step = _priority_scheduler(
+        long_prefill_budget, long_prefill_decode_budget=decode_budget
+    )
+    _add_classed_prompts(scheduler, "chat", 1, 16, priority=0)
+    step()
+    assert not scheduler.running[0].is_prefill_chunk
+    return scheduler, step
+
+
+def test_priority_decode_budget_caps_bulk_beside_an_interactive_decode():
+    scheduler, step = _decoding_chat_scheduler(0, 600)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    # Waiting pass: chat0 decodes one token, bulk0 is capped.
+    scheduled = step()
+    assert scheduled["chat0"] == 1
+    assert scheduled["bulk0"] == 600
+    # Running pass: the running bulk prefill is capped too.
+    scheduled = step()
+    assert scheduled["chat0"] == 1
+    assert scheduled["bulk0"] == 600
+
+
+def test_priority_decode_budget_ignores_bulk_decodes():
+    scheduler, step = _priority_scheduler(0, long_prefill_decode_budget=600)
+    _add_classed_prompts(scheduler, "bulk", 1, 100, priority=1)
+    step()
+    assert not scheduler.running[0].is_prefill_chunk
+    _add_classed_prompts(scheduler, "blk", 1, 3000, priority=1)
+    scheduled = step()
+    assert scheduled["bulk0"] == 1
+    assert scheduled["blk0"] == 2047
+
+
+def test_priority_decode_budget_does_not_cap_without_interactive_requests():
+    scheduler, step = _priority_scheduler(0, long_prefill_decode_budget=600)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    assert step()["bulk0"] == 2048
+
+
+@pytest.mark.parametrize(
+    "long_budget, decode_budget, expected",
+    [(600, 300, 300), (300, 600, 300), (600, 0, 600), (0, 0, 1847)],
+)
+def test_priority_decode_budget_with_a_waiting_interactive_request(
+    long_budget, decode_budget, expected
+):
+    # chat0 decodes and chat1 waits, so both budgets apply; the smaller wins.
+    scheduler, step = _decoding_chat_scheduler(long_budget, decode_budget)
+    _add_classed_prompts(scheduler, "chatw", 1, 200, priority=0)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    scheduled = step()
+    assert scheduled["chatw0"] == 200
+    assert scheduled["bulk0"] == expected
+
+
+def test_priority_decode_budget_off_leaves_an_interactive_decode_uncapped():
+    scheduler, step = _decoding_chat_scheduler(600, 0)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    assert step()["bulk0"] == 2047
+
+
+def test_priority_decode_budget_does_not_apply_to_fcfs():
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        long_prefill_decode_budget=600,
+    )
+    assert not scheduler.long_prefill_by_priority
+
+
+def test_decode_budget_validation():
+    with pytest.raises(ValueError):
+        SchedulerConfig(long_prefill_decode_budget=-1)
+
+
 def test_fcfs_budget_ignores_request_priority():
     scheduler, step = _long_prefill_scheduler(600, with_decode=False)
     _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)

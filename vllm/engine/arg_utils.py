@@ -607,6 +607,7 @@ class EngineArgs:
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
     long_prefill_budget: int = SchedulerConfig.long_prefill_budget
+    long_prefill_decode_budget: int = SchedulerConfig.long_prefill_decode_budget
     long_prefill_skip_blocked: bool = SchedulerConfig.long_prefill_skip_blocked
     long_prefill_max_skips: int = SchedulerConfig.long_prefill_max_skips
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
@@ -1850,6 +1851,10 @@ class EngineArgs:
             **scheduler_kwargs["long_prefill_budget"],
         )
         scheduler_group.add_argument(
+            "--long-prefill-decode-budget",
+            **scheduler_kwargs["long_prefill_decode_budget"],
+        )
+        scheduler_group.add_argument(
             "--long-prefill-skip-blocked",
             **scheduler_kwargs["long_prefill_skip_blocked"],
         )
@@ -2839,6 +2844,7 @@ class EngineArgs:
                 self.long_prefill_token_threshold_adaptive
             ),
             long_prefill_budget=self.long_prefill_budget,
+            long_prefill_decode_budget=self.long_prefill_decode_budget,
             long_prefill_skip_blocked=self.long_prefill_skip_blocked,
             long_prefill_max_skips=self.long_prefill_max_skips,
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,

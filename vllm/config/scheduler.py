@@ -136,6 +136,17 @@ class SchedulerConfig:
     exactly while a request with priority <= 0 (interactive) is waiting or
     still prefilling. With none, bulk requests use the whole step."""
 
+    long_prefill_decode_budget: int = Field(default=0, ge=0)
+    """Priority scheduling policy only. Cap on the total prefill tokens that
+    bulk requests (priority > 0) may use in one scheduler step while a request
+    with priority <= 0 (interactive) is running in decode and none is waiting
+    or prefilling. Rounded down to the prefill chunk alignment, but at least
+    one aligned chunk so bulk requests always advance. While an interactive
+    request is waiting or prefilling, long_prefill_budget applies; if both
+    apply, the smaller one is used. With no interactive request, bulk requests
+    are uncapped. 0 disables the cap (default). Ignored when chunked prefill is
+    disabled."""
+
     long_prefill_skip_blocked: bool = Field(default=False)
     """When a long request (see long_prefill_budget; under the priority
     policy, a request with priority > 0) at the head of the waiting queue
@@ -417,6 +428,7 @@ class SchedulerConfig:
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
             "long_prefill_budget",
+            "long_prefill_decode_budget",
             "long_prefill_skip_blocked",
             "long_prefill_max_skips",
             "pp_microbatch_min_tokens",
@@ -454,6 +466,7 @@ class SchedulerConfig:
             self.enable_chunked_prefill = False
             self.long_prefill_token_threshold = 0
             self.long_prefill_budget = 0
+            self.long_prefill_decode_budget = 0
             logger.info(
                 "Encoder-decoder models do not support chunked prefill nor"
                 " prefix caching; disabling both."

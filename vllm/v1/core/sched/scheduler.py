@@ -168,8 +168,14 @@ class Scheduler(SchedulerInterface):
         # decoding; rounded down to the prefill chunk alignment so a chunk
         # ending at the budget stays aligned. 0 disables it.
         self.long_prefill_budget = 0
+        # Priority policy only: per-step cap on bulk prefill tokens while an
+        # interactive request is decoding and none is waiting or prefilling.
+        self.long_prefill_decode_budget = 0
         if self.scheduler_config.enable_chunked_prefill:
             self.long_prefill_budget = self.scheduler_config.long_prefill_budget
+            self.long_prefill_decode_budget = (
+                self.scheduler_config.long_prefill_decode_budget
+            )
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
@@ -263,8 +269,8 @@ class Scheduler(SchedulerInterface):
         # with priority > 0 (bulk) while a priority <= 0 (interactive) request
         # is waiting or prefilling, instead of capping by prompt length.
         self.priority_classes = self.policy == SchedulingPolicy.PRIORITY
-        self.long_prefill_by_priority = (
-            self.priority_classes and self.long_prefill_budget > 0
+        self.long_prefill_by_priority = self.priority_classes and (
+            self.long_prefill_budget > 0 or self.long_prefill_decode_budget > 0
         )
         self.long_prefill_skip_blocked = self.scheduler_config.long_prefill_skip_blocked
         # Running summary of the waiting requests, read by make_stats().
@@ -915,15 +921,26 @@ class Scheduler(SchedulerInterface):
         # Under the priority policy it instead caps the requests with
         # priority > 0 while a priority <= 0 request is waiting or prefilling;
         # with none, bulk requests use the whole step.
-        if self.long_prefill_budget > 0 and (
-            self._interactive_prefill_pending()
-            if self.long_prefill_by_priority
-            else (
-                any(not r.is_prefill_chunk for r in self.running)
-                or any(
-                    r.num_tokens - r.num_computed_tokens <= long_prefill_min_remaining
-                    for r in self.waiting
+        if self.long_prefill_by_priority:
+            budgets = []
+            if self.long_prefill_budget > 0 and self._interactive_prefill_pending():
+                budgets.append(self.long_prefill_budget)
+            if (
+                self.long_prefill_decode_budget > 0
+                and self._interactive_decode_running()
+            ):
+                budgets.append(self.long_prefill_decode_budget)
+            if budgets:
+                alignment = self.prefill_chunk_alignment
+                # At least one aligned chunk, so bulk always advances.
+                long_prefill_left = max(
+                    alignment, min(budgets) // alignment * alignment
                 )
+        elif self.long_prefill_budget > 0 and (
+            any(not r.is_prefill_chunk for r in self.running)
+            or any(
+                r.num_tokens - r.num_computed_tokens <= long_prefill_min_remaining
+                for r in self.waiting
             )
         ):
             alignment = self.prefill_chunk_alignment
@@ -3723,6 +3740,10 @@ class Scheduler(SchedulerInterface):
             queue and queue.peek_request().priority <= 0
             for queue in (self.kv_holding_waiting, self.waiting)
         ) or any(r.priority <= 0 and r.is_prefill_chunk for r in self.running)
+
+    def _interactive_decode_running(self) -> bool:
+        """Whether a priority <= 0 request is running in decode."""
+        return any(r.priority <= 0 and not r.is_prefill_chunk for r in self.running)
 
     def _bulk_prefill_is_long(self, remaining: int) -> bool:
         """Whether a bulk request's prefill is long for the priority budget:
