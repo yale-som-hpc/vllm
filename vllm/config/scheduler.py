@@ -127,7 +127,23 @@ class SchedulerConfig:
     several long prompts together can still fill the whole step; this limits
     them together, which keeps decode steps short. Short prefills are
     unaffected. The cap does not apply when no request is decoding. Ignored
-    when chunked prefill is disabled."""
+    when chunked prefill is disabled.
+
+    Under the priority scheduling policy the cap is class-aware instead: long
+    means priority > 0 (bulk) regardless of prompt length, and the cap applies
+    to the prefill tokens of bulk requests, running and waiting together,
+    exactly while a request with priority <= 0 (interactive) is waiting or
+    still prefilling. With none, bulk requests use the whole step."""
+
+    long_prefill_skip_blocked: bool = Field(default=False)
+    """When a long request (see long_prefill_budget; under the priority
+    policy, a request with priority > 0) at the head of the waiting queue
+    cannot be scheduled because the Mamba block-aligned split leaves it no
+    tokens or because its KV blocks cannot be allocated, skip it for this step
+    instead of stopping the waiting pass, so short requests behind it can still
+    be admitted. Short requests are unaffected. The skipped request is retried
+    next step, so it can wait longer while short requests keep using the
+    blocks it needs."""
 
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Lower bound on the per-step prefill token limit for pipeline parallelism.
@@ -391,6 +407,7 @@ class SchedulerConfig:
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
             "long_prefill_budget",
+            "long_prefill_skip_blocked",
             "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
             "max_num_queued_tokens",

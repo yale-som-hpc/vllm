@@ -29,6 +29,7 @@ from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.spec_decode import SpecDecodingLogging, SpecDecodingProm
 from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
+    WAITING_EXIT_REASONS,
     CachingMetrics,
     IterationStats,
     MultiModalCacheStats,
@@ -579,6 +580,20 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 gauge_waiting_by_reason, per_engine_labelvalues_with_reason
             )
 
+        gauge_waiting_long = self._gauge_cls(
+            name="vllm:num_requests_waiting_long",
+            documentation=(
+                "Number of waiting requests whose remaining prefill exceeds "
+                "long_prefill_token_threshold (or long_prefill_budget if that "
+                "is 0). Always 0 when both are 0."
+            ),
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_waiting_long = create_metric_per_engine(
+            gauge_waiting_long, per_engine_labelvalues
+        )
+
         self.gauge_kv_fetch_by_stage: dict[str, dict[int, Gauge]] = {}
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None and kv_transfer_config.is_kv_consumer:
@@ -756,6 +771,24 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.counter_num_preempted_reqs = create_metric_per_engine(
             counter_num_preempted_reqs, per_engine_labelvalues
         )
+
+        counter_waiting_exit = self._counter_cls(
+            name="vllm:scheduler_waiting_exit",
+            documentation=(
+                "Number of scheduler steps whose waiting-request pass stopped "
+                "for each reason."
+            ),
+            labelnames=labelnames + ["reason"],
+        )
+        self.counter_waiting_exit: dict[str, dict[int, Counter]] = {}
+        for exit_reason in WAITING_EXIT_REASONS:
+            self.counter_waiting_exit[exit_reason] = create_metric_per_engine(
+                counter_waiting_exit,
+                {
+                    idx: labelvalues + [exit_reason]
+                    for idx, labelvalues in per_engine_labelvalues.items()
+                },
+            )
 
         counter_prompt_tokens = self._counter_cls(
             name="vllm:prompt_tokens",
@@ -1203,6 +1236,11 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.gauge_waiting_by_reason[WAITING_REASON_DEFERRED][engine_idx].set(
                 scheduler_stats.num_skipped_waiting_reqs
             )
+            self.gauge_waiting_long[engine_idx].set(
+                scheduler_stats.num_waiting_long_reqs
+            )
+            for exit_reason, count in scheduler_stats.waiting_exit_counts.items():
+                self.counter_waiting_exit[exit_reason][engine_idx].inc(count)
             for stage, gauges in self.gauge_kv_fetch_by_stage.items():
                 gauges[engine_idx].set(
                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)

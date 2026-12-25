@@ -223,6 +223,20 @@ KV_FETCH_STAGES = (
 )
 
 
+# Why the scheduler's waiting-request pass stopped admitting for a step.
+WAITING_EXIT_REASONS = (
+    "queue_empty",
+    "budget_exhausted",
+    "max_running",
+    "input_budget_le_draft",
+    "async_kv_limit",
+    "defer_prefills",
+    "mamba_split_zero",
+    "kv_alloc_fail",
+    "other",
+)
+
+
 @dataclass(slots=True)
 class SchedulerStats:
     """Stats associated with the scheduler."""
@@ -232,8 +246,13 @@ class SchedulerStats:
     num_waiting_reqs: int = 0  # waiting requests not deferred
     # waiting requests deferred by transient constraints or a blocked status
     num_skipped_waiting_reqs: int = 0
+    # waiting requests (any queue) with more remaining prefill tokens than
+    # long_prefill_token_threshold, or long_prefill_budget if that is 0
+    num_waiting_long_reqs: int = 0
     # requests preempted since the previous stats, counted at preemption time
     num_preempted_reqs: int = 0
+    # waiting-pass exits since the previous stats, by WAITING_EXIT_REASONS
+    waiting_exit_counts: dict[str, int] = field(default_factory=dict)
 
     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
 

@@ -11587,3 +11587,203 @@ def test_long_prefill_budget_validation():
     validate(alignment=64, budget=64)
     with pytest.raises(ValueError, match="long_prefill_budget"):
         validate(alignment=64, budget=63)
+
+
+def _priority_scheduler(long_prefill_budget: int, **kwargs):
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        long_prefill_budget=long_prefill_budget,
+        scheduling_policy="priority",
+        **kwargs,
+    )
+
+    def step():
+        output = scheduler.schedule()
+        scheduled = list(output.num_scheduled_tokens)
+        sampled = []
+        for req_id in scheduled:
+            request = scheduler.requests[req_id]
+            done = request.num_computed_tokens >= request.num_tokens
+            sampled.append([0] if done else [])
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=scheduled, sampled_token_ids=sampled)
+        )
+        return output.num_scheduled_tokens
+
+    return scheduler, step
+
+
+def _add_classed_prompts(
+    scheduler, prefix: str, num_requests: int, num_tokens: int, priority: int
+):
+    for request in create_requests(
+        num_requests=num_requests,
+        num_tokens=num_tokens,
+        max_tokens=100,
+        req_ids=[f"{prefix}{i}" for i in range(num_requests)],
+    ):
+        request.priority = priority
+        scheduler.add_request(request)
+
+
+def test_priority_budget_caps_bulk_while_an_interactive_request_waits():
+    scheduler, step = _priority_scheduler(600)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    _add_classed_prompts(scheduler, "chat", 1, 200, priority=0)
+    scheduled = step()
+    assert scheduled["chat0"] == 200
+    assert scheduled["bulk0"] == 600
+
+
+def test_priority_budget_does_not_cap_bulk_without_interactive_requests():
+    scheduler, step = _priority_scheduler(600)
+    _add_classed_prompts(scheduler, "bulk", 2, 3000, priority=1)
+    # Waiting pass: the first bulk prompt takes the whole step.
+    assert _tokens(step(), "bulk") == 2048
+    # Running pass: still uncapped.
+    assert _tokens(step(), "bulk") == 2048
+
+
+def test_priority_budget_applies_to_a_running_bulk_prefill():
+    scheduler, step = _priority_scheduler(600)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    assert step()["bulk0"] == 2048
+    _add_classed_prompts(scheduler, "chat", 1, 200, priority=0)
+    scheduled = step()
+    assert scheduled["bulk0"] == 600
+    assert scheduled["chat0"] == 200
+
+
+def test_priority_budget_holds_while_an_interactive_prefill_is_running():
+    scheduler, step = _priority_scheduler(600)
+    # The interactive prompt is long, but only bulk requests are capped.
+    _add_classed_prompts(scheduler, "chat", 1, 3000, priority=0)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    scheduled = step()
+    assert scheduled == {"chat0": 2048}
+    # chat0 is still prefilling (running), so bulk0 stays capped.
+    scheduled = step()
+    assert scheduled["chat0"] == 952
+    assert scheduled["bulk0"] == 600
+    # chat0 now decodes: nothing interactive is prefilling or waiting.
+    scheduled = step()
+    assert scheduled["chat0"] == 1
+    assert scheduled["bulk0"] > 600
+
+
+def test_priority_budget_does_not_count_bulk_decodes():
+    scheduler, step = _priority_scheduler(600)
+    _add_classed_prompts(scheduler, "bulk", 1, 100, priority=1)
+    step()
+    assert not scheduler.running[0].is_prefill_chunk
+    _add_classed_prompts(scheduler, "chat", 1, 200, priority=0)
+    _add_classed_prompts(scheduler, "blk", 1, 3000, priority=1)
+    scheduled = step()
+    assert scheduled["bulk0"] == 1
+    assert scheduled["blk0"] == 600
+
+
+def test_fcfs_budget_ignores_request_priority():
+    scheduler, step = _long_prefill_scheduler(600, with_decode=False)
+    _add_classed_prompts(scheduler, "bulk", 1, 3000, priority=1)
+    _add_classed_prompts(scheduler, "chat", 1, 200, priority=0)
+    _add_classed_prompts(scheduler, "chatlong", 1, 3000, priority=0)
+    # The short chat0 engages the budget. Long means long by length, whatever
+    # the priority: bulk0 takes 512 (the per-request threshold) of the 600,
+    # chatlong0 the 88 left.
+    scheduled = step()
+    assert scheduled["bulk0"] == 512
+    assert scheduled["chat0"] == 200
+    assert scheduled["chatlong0"] == 88
+
+
+def test_waiting_exit_reasons_are_counted_and_reported():
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        long_prefill_budget=600,
+    )
+    _add_prompts(scheduler, "r", 1, 100)
+    scheduler.schedule()
+    assert scheduler._waiting_exit_counts == {"queue_empty": 1}
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert stats.waiting_exit_counts == {"queue_empty": 1}
+    assert scheduler._waiting_exit_counts == {}
+
+    # s0 and s1 use the 2048-token step; s2 is left waiting and is long.
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        long_prefill_budget=600,
+    )
+    _add_prompts(scheduler, "s", 3, 1500)
+    scheduler.schedule()
+    stats = scheduler.make_stats()
+    assert stats is not None
+    assert stats.waiting_exit_counts == {"budget_exhausted": 1}
+    assert stats.num_waiting_long_reqs == 1
+
+
+def test_waiting_exit_reason_when_the_running_slots_are_full():
+    scheduler = create_scheduler(max_num_seqs=1, max_num_batched_tokens=2048)
+    _add_prompts(scheduler, "r", 2, 100)
+    scheduler.schedule()
+    assert scheduler._waiting_exit_counts == {"max_running": 1}
+
+
+@pytest.mark.parametrize("skip_blocked", [False, True])
+def test_long_prefill_skip_blocked_admits_short_requests_behind_a_kv_blocked_long(
+    skip_blocked,
+):
+    # 19 usable blocks of 16 tokens: the 3000-token request cannot allocate its
+    # first chunk, the 100-token request needs 7 blocks.
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        long_prefill_budget=600,
+        long_prefill_skip_blocked=skip_blocked,
+        num_blocks=20,
+    )
+    _add_prompts(scheduler, "long", 1, 3000)
+    _add_prompts(scheduler, "short", 1, 100)
+    scheduled = scheduler.schedule().num_scheduled_tokens
+    if skip_blocked:
+        assert scheduled == {"short0": 100}
+        assert scheduler._waiting_exit_counts == {"queue_empty": 1}
+    else:
+        assert scheduled == {}
+        assert scheduler._waiting_exit_counts == {"kv_alloc_fail": 1}
+    waiting = [r.request_id for r in scheduler.waiting]
+    assert waiting == (["long0"] if skip_blocked else ["long0", "short0"])
+
+
+@pytest.mark.parametrize(
+    ("policy", "priority", "remaining", "expected"),
+    [
+        ("fcfs", 0, 3000, True),
+        ("fcfs", 0, 600, False),  # at most the budget: short
+        ("fcfs", 1, 100, False),  # priority means nothing under FCFS
+        ("priority", 1, 100, True),  # bulk, whatever its length
+        ("priority", 0, 100, False),  # interactive and short
+        ("priority", 0, 3000, True),  # long by length
+    ],
+)
+def test_long_prefill_skip_blocked_only_skips_long_requests(
+    policy, priority, remaining, expected
+):
+    stub = SimpleNamespace(
+        long_prefill_skip_blocked=True,
+        priority_classes=policy == "priority",
+        long_prefill_budget=600,
+        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+    )
+    request = SimpleNamespace(priority=priority)
+    assert Scheduler._skips_blocked_long(stub, request, remaining) is expected
+    stub.long_prefill_skip_blocked = False
+    assert Scheduler._skips_blocked_long(stub, request, remaining) is False
