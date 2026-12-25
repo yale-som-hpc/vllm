@@ -305,31 +305,41 @@ class BlockPool:
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
                 if placeable:
-                    self.kv_event_queue.append(
-                        self._build_block_stored_event(
-                            request,
-                            block_hashes=[new_hashes[-1]],
-                            parent_block_hash=None,
-                            start_token_idx=0,
-                            end_token_idx=num_hash_tokens,
-                            block_size=block_size,
-                            kv_cache_group_id=kv_cache_group_id,
-                            extra_keys_list=[
-                                self.generate_event_extra_keys(
-                                    request,
-                                    num_hash_tokens - block_size,
-                                    num_hash_tokens,
-                                    0,
-                                )[0]
-                            ],
-                            lookahead_token_ids=(
-                                [self.get_lookahead_token_ids(request, num_hash_tokens)]
-                                if self.num_hash_lookahead_tokens
-                                else None
-                            ),
-                            report_tokens=True,
+                    # Advisory event: building it must never stop a cache store.
+                    try:
+                        self.kv_event_queue.append(
+                            self._build_block_stored_event(
+                                request,
+                                block_hashes=[new_hashes[-1]],
+                                parent_block_hash=None,
+                                start_token_idx=0,
+                                end_token_idx=num_hash_tokens,
+                                block_size=block_size,
+                                kv_cache_group_id=kv_cache_group_id,
+                                extra_keys_list=[
+                                    self.generate_event_extra_keys(
+                                        request,
+                                        num_hash_tokens - block_size,
+                                        num_hash_tokens,
+                                        0,
+                                    )[0]
+                                ],
+                                lookahead_token_ids=(
+                                    [
+                                        self.get_lookahead_token_ids(
+                                            request, num_hash_tokens
+                                        )
+                                    ]
+                                    if self.num_hash_lookahead_tokens
+                                    else None
+                                ),
+                                report_tokens=True,
+                            )
                         )
-                    )
+                    except Exception as e:
+                        logger.warning_once(
+                            "KV store event failed; not reported: %s", repr(e)[:300]
+                        )
 
         if self.enable_kv_cache_events and not placeable:
             if num_cached_blocks == 0:
