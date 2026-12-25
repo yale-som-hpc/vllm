@@ -68,7 +68,7 @@ class Cohort:
     def release(self, manager, request):
         # Only release via upstream's normal lifetime machinery. Save object
         # references (never the KV payload) to reorder after dropping our refs.
-        if not self.pending.get(request.request_id, False):
+        if not (self.pending.get(request.request_id, False) or evicts_early(request)):
             manager.coordinator.free(request)
             return
         groups = manager.get_blocks(request.request_id).blocks
@@ -137,6 +137,11 @@ class BranchCohort(Cohort):
         return get_block_hash(block.block_hash) in self.resident
 
 
+def evicts_early(request):
+    """Per-request hint (vllm_xargs som_evict_early=1)."""
+    return getattr(request, "evict_early", False) is True
+
+
 class Deferred(list):
     """Keep priority with a deferred release, even after request retirement."""
 
@@ -156,10 +161,24 @@ class Disabled:
         return keys
 
     def release(self, manager, request):
+        if not evicts_early(request):
+            manager.coordinator.free(request)
+            return
+        groups = manager.get_blocks(request.request_id).blocks
+        blocks = [b for group in groups for b in reversed(group) if not b.is_null]
         manager.coordinator.free(request)
+        self.demote(manager, blocks)
 
     def demote(self, manager, blocks):
-        pass
+        pools = defaultdict(dict)
+        for block in blocks:
+            if block.is_null or block.ref_cnt or block.block_hash is None:
+                continue
+            pool = block.pool() if block.pool is not None else manager.block_pool
+            if pool is not None:
+                pools[pool][block.block_id] = block
+        for pool, unique in pools.items():
+            pool.deprioritize_blocks(unique.values())
 
 
 policy_type = BranchCohort if os.getenv("SOM_BRANCH_COHORT") == "1" else Cohort

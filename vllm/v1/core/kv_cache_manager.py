@@ -857,7 +857,8 @@ class KVCacheManager:
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
         blocks = self.coordinator.pop_blocks_for_free(request)
-        return Deferred(blocks) if policy.pending.get(request.request_id) else blocks
+        hinted = policy.pending.get(request.request_id) or evicts_early(request)
+        return Deferred(blocks) if hinted else blocks
 
     def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Return previously popped or retained blocks to the block pool."""
@@ -1218,4 +1219,4 @@ class KVCacheManager:
         """Whether any group must wait a step to take this prefix-cache hit."""
         return self.coordinator.defers_hit(new_computed_blocks.blocks)
 
-from vllm.v1.core.som_cohort import Deferred, policy
+from vllm.v1.core.som_cohort import Deferred, evicts_early, policy

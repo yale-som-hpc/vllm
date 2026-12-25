@@ -114,6 +114,8 @@ class Request:
         # P/D: M-RoPE position delta the KV producer's worker computed for the
         # prompt, reported to the decode instance in kv_transfer_params.
         self.mrope_position_delta: int | None = None
+        # Per-request hint: evict this request's freed blocks early.
+        self.evict_early = False
 
         if pooling_params is not None:
             # Pooling models.
@@ -134,6 +136,11 @@ class Request:
                 )
                 self.kv_cache_report_mode = sampling_params.extra_args.get(
                     "kv_cache_report_mode", "incremental"
+                )
+                # vllm_xargs {"som_evict_early": 1}: free this request's blocks
+                # into the middle eviction tier instead of the LRU tail.
+                self.evict_early = (
+                    sampling_params.extra_args.get("som_evict_early") == 1
                 )
             else:
                 self.kv_cache_report_mode = "incremental"
