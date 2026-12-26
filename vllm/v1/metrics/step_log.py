@@ -74,10 +74,6 @@ def parse_request_id(engine_id: str) -> tuple[str, int | None, bool]:
     return match.group(1), None if child is None else int(child), True
 
 
-def gateway_request_id(engine_id: str) -> str:
-    return parse_request_id(engine_id)[0]
-
-
 def _finite(value: float | None) -> float | None:
     return value if value is not None and math.isfinite(value) else None
 

@@ -8,7 +8,7 @@ import time
 import pytest
 
 from vllm.v1.metrics import step_log as step_log_module
-from vllm.v1.metrics.step_log import gateway_request_id, parse_request_id
+from vllm.v1.metrics.step_log import parse_request_id
 from vllm.v1.outputs import ModelRunnerOutput
 
 from .utils import create_requests, create_scheduler
@@ -51,9 +51,9 @@ def _read(path) -> list[dict]:
 
 
 def test_gateway_request_id():
-    assert gateway_request_id(f"chatcmpl-{UUID}-1a2b3c4d") == UUID
-    assert gateway_request_id(UUID) == UUID
-    assert gateway_request_id("other-id") == "other-id"
+    assert parse_request_id(f"chatcmpl-{UUID}-1a2b3c4d") == (UUID, None, True)
+    assert parse_request_id(UUID) == (UUID, None, True)
+    assert parse_request_id("other-id") == ("other-id", None, False)
 
 
 def test_unusual_request_ids():
