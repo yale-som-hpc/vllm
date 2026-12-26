@@ -67,6 +67,14 @@ def request_owner(req_context) -> list[int]:
     return list(UNATTRIBUTED_OWNER)
 
 
+def request_skips_store(req_context) -> bool:
+    """The gateway sent kv_transfer_params["som_no_offload"] = 1: this request's blocks are not
+    stored in the host pool (it still reads what the pool holds). Only the gateway sets it."""
+    params = getattr(req_context, "kv_transfer_params", None)
+    flag = params.get("som_no_offload") if isinstance(params, dict) else None
+    return type(flag) is int and flag == 1
+
+
 class SharedPoolPolicy(CachePolicy):
     """The stock CachePolicy contract over the index owner.
 
@@ -350,6 +358,8 @@ class SharedPoolManager(CPUOffloadingManager):
 
     def _prepare_store(self, keys, req_context, **kwargs):
         self._release_reserved()
+        if request_skips_store(req_context):
+            return None
         keys = list(keys)
         policy = self._policy
         policy.prefetch(keys)

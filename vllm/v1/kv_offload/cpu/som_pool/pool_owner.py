@@ -67,14 +67,17 @@ HOLDER = (
 UNATTRIBUTED = 0
 INTERACTIVE, BULK, BATCH = range(3)
 CLASS_NAMES = ("interactive", "bulk", "batch")
-ACTIVE_WINDOW_S = 600.0
+ACTIVE_WINDOW_S = float(os.environ.get("SOM_POOL_ACTIVE_WINDOW_S", "300"))
 MIN_SHARE_TENANTS = 4
-BATCH_CAP = 0.20  # of the host tier
+BATCH_CAP = float(
+    os.environ.get("SOM_POOL_BATCH_CAP", "0.20")
+)  # of the host tier, held by the batch class
 PIN_CAP = 0.40  # of the host tier, held by commit leases; SOM_POOL_PIN_CAP overrides
 PIN_CAP_MIN_SLOTS = 64
 HOLDER_SHARE = (
     0.5  # of a tenant's share of the lease cap that the gateway's holds may use
 )
+HOLDER_OPS = ("lease_many", "unlease", "set_no_floor")
 NO_WRITE = -2  # below every end token, -1 (unknown) included
 PIN_REFUSED = (
     -2
@@ -154,6 +157,7 @@ def pick_tenant(
     active: Collection[int],
     requester: int,
     exhausted: Collection[tuple[int, bool]] = (),
+    no_floor: Collection[int] = (),
 ) -> Pick | None:
     """Whose chunk to evict next.
 
@@ -161,6 +165,8 @@ def pick_tenant(
     oldest: age stamp of each tenant's oldest chunk (smaller = older).
     active: tenants with activity in the last ACTIVE_WINDOW_S, the requester included.
     exhausted: (tenant, batch_only) pairs with no evictable chunk left.
+    no_floor: tenants the gateway says rarely come back; like an inactive tenant they have no
+    floor, so they are over their share whenever they hold anything.
 
     1. Batch above its cap (20% of the tier): the tenant holding the most batch.
     2. The tenant with the largest used / F above 1. A tenant that is not active has no
@@ -187,7 +193,9 @@ def pick_tenant(
         return None
 
     def over(tenant: int) -> float:
-        return used[tenant] / floor if tenant in active else float("inf")
+        if tenant in no_floor or tenant not in active:
+            return float("inf")
+        return used[tenant] / floor
 
     above = [t for t in held if over(t) > 1]
     if above:
@@ -226,6 +234,7 @@ def select_victims(
     requester: int,
     chunks_of: Callable[[int, bool, set[int]], Iterable[Chunk]],
     partial: bool = False,
+    no_floor: Collection[int] = (),
 ) -> list[tuple[str, Chunk]] | None:
     """Chunks to evict, with the rule that chose each, until at least `need` slots are freed.
 
@@ -243,7 +252,7 @@ def select_victims(
     freed = 0
     while freed < need:
         pick = pick_tenant(
-            used, batch_used, oldest, capacity, active, requester, exhausted
+            used, batch_used, oldest, capacity, active, requester, exhausted, no_floor
         )
         if pick is None:
             break
@@ -339,6 +348,9 @@ class PoolIndex:
             tuple[int, int], set[int]
         ] = {}  # READY slots of one conversation
         self.last_seen: dict[int, float] = {}
+        self.no_floor: set[int] = (
+            set()
+        )  # tenants the gateway says rarely return (op_set_no_floor)
         self.npinned = 0  # slots with at least one pin
         self.tenant_pinned: Counter[int] = Counter()
         # Commit leases (the speculative pins the cap governs), by requesting tenant. One
@@ -677,6 +689,7 @@ class PoolIndex:
             requester,
             chunks_of,
             partial,
+            self.no_floor,
         )
         if chosen is None:
             return None
@@ -992,6 +1005,11 @@ class PoolIndex:
                     and self.tenant[copy] == tenant
                 ):
                     self._retag(copy, conv)
+
+    def op_set_no_floor(self, rank, tenants):
+        """The gateway names the tenants that get no floor (it replaces the set). A malformed
+        entry is ignored; an empty list gives every tenant its floor back."""
+        self.no_floor = {t for t in tenants if type(t) is int and 0 < t < TENANT_MAX}
 
     def op_reset(self, rank, drop_ready):
         """Forget what this rank holds: pins, reservations, unpublished writes.
@@ -1485,6 +1503,7 @@ class Server:
         if link.role == "holder" and self.index is not None:
             # A gateway that died takes its leases with it; nobody else would release them.
             self.index.op_release_pins(HOLDER)
+            self.index.no_floor = set()
         if link.role == "sched" and self.index is not None:
             self.index.drop_rank(link.rank)
             self.attached[link.rank] = False
@@ -1577,8 +1596,10 @@ class Server:
             raise RuntimeError("attach first")
         if link.role == "worker":
             raise RuntimeError("workers do not use the index")
-        if link.role == "holder" and name not in ("lease_many", "unlease"):
-            raise RuntimeError("holders only lease and unlease")
+        if link.role == "holder" and name not in HOLDER_OPS:
+            raise RuntimeError(
+                "holders only lease, unlease and set the no-floor tenants"
+            )
         if self.index is None:
             if name == "residency":
                 return [0, []]
