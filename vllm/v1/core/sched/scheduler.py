@@ -48,8 +48,9 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.sched.bulk_step_guard import BulkStepGuard
+from vllm.v1.core.sched.bulk_step_guard import DEFAULT_HOLD_MS, BulkStepGuard
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+from vllm.v1.core.sched.engine_policy import PolicyFile, SomKnobs, apply_document
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -558,6 +559,12 @@ class Scheduler(SchedulerInterface):
         if self.prefill_chunk_alignment > 1:
             self._validate_prefill_chunk_alignment()
         self._validate_step_prefill_budget()
+        # SOM_ENGINE_POLICY_FILE: re-read the SOM knobs above between steps.
+        self.policy_file = PolicyFile.from_env()
+        self.som_knobs = self._startup_som_knobs()
+        if self.policy_file is not None:
+            self._log_som_knobs(None)  # the startup values
+            self._poll_engine_policy(force=True)
         # Only split at shared-prefix junctions the manager can publish.
         self.mamba_shared_prefix_checkpoint = (
             self.mamba_partial_cache_hit
@@ -677,6 +684,90 @@ class Scheduler(SchedulerInterface):
                 "SOM_STEP_PREFILL_BUDGET must be at least the prefill chunk "
                 f"alignment ({alignment})."
             )
+
+    def _startup_som_knobs(self) -> SomKnobs:
+        guard, contended = self.bulk_guard, self.step_prefill_contended
+        hold_s = guard.hold_s if guard else contended.hold_s if contended else None
+        return SomKnobs(
+            bulk_step_budget=guard.budget if guard else None,
+            bulk_step_decodes=guard.decodes if guard else None,
+            bulk_step_hold_ms=DEFAULT_HOLD_MS if hold_s is None else hold_s * 1000,
+            step_prefill_budget=self.step_prefill_budget,
+            step_prefill_contended=contended is not None,
+        )
+
+    def _poll_engine_policy(self, force: bool = False) -> None:
+        """Apply a changed SOM_ENGINE_POLICY_FILE. Called only at the top of
+        schedule(), so a step never sees its knobs change midway."""
+        assert self.policy_file is not None
+        polled = self.policy_file.poll(force)
+        if polled is None:
+            return
+        doc, mtime_ns = polled
+        try:
+            knobs = apply_document(doc, self.som_knobs)
+            self._validate_som_knobs(knobs)
+        except ValueError as e:
+            logger.error("SOM_ENGINE_POLICY_FILE rejected, keeping last values: %s", e)
+            return
+        if knobs == self.som_knobs and not force:
+            return
+        self._install_som_knobs(knobs)
+        self._log_som_knobs(mtime_ns)
+
+    def _log_som_knobs(self, mtime_ns: int | None) -> None:
+        logger.info("SOM engine policy: %s", self.som_knobs.as_row())
+        if self.step_log is not None:
+            self.step_log.put(
+                dict(
+                    type="policy",
+                    step=self.current_step,
+                    wall_ns=time.time_ns(),
+                    mono_ns=self.step_log.clock(),
+                    file_mtime_ns=mtime_ns,
+                    **self.som_knobs.as_row(),
+                )
+            )
+
+    def _validate_som_knobs(self, knobs: SomKnobs) -> None:
+        alignment = self._step_prefill_alignment()
+        bulk = knobs.bulk_step_budget
+        if (bulk is not None or knobs.bulk_step_decodes is not None) and (
+            not self.priority_classes
+        ):
+            raise ValueError("bulk_step_* needs the priority scheduling policy")
+        if bulk is not None and bulk < max(self.prefill_chunk_alignment, 1):
+            raise ValueError(
+                "bulk_step_budget must be at least the prefill chunk alignment "
+                f"({self.prefill_chunk_alignment})"
+            )
+        step = knobs.step_prefill_budget
+        if step is not None and step < alignment:
+            raise ValueError(
+                f"step_prefill_budget must be at least the prefill chunk alignment "
+                f"({alignment})"
+            )
+
+    def _install_som_knobs(self, knobs: SomKnobs) -> None:
+        hold_s = knobs.bulk_step_hold_ms / 1000
+        if knobs.bulk_step_budget is None and knobs.bulk_step_decodes is None:
+            self.bulk_guard = None
+        elif self.bulk_guard is None:
+            self.bulk_guard = BulkStepGuard(
+                knobs.bulk_step_budget, knobs.bulk_step_decodes, hold_s
+            )
+        else:
+            self.bulk_guard.budget = knobs.bulk_step_budget
+            self.bulk_guard.decodes = knobs.bulk_step_decodes
+            self.bulk_guard.hold_s = hold_s
+        self.step_prefill_budget = knobs.step_prefill_budget
+        if not (knobs.step_prefill_budget and knobs.step_prefill_contended):
+            self.step_prefill_contended = None
+        elif self.step_prefill_contended is None:
+            self.step_prefill_contended = ContendedHold(hold_s)
+        else:
+            self.step_prefill_contended.hold_s = hold_s
+        self.som_knobs = knobs
 
     def _validate_prefill_chunk_alignment(self) -> None:
         """Reject configs under which an aligned prefill could never advance."""
@@ -888,6 +979,8 @@ class Scheduler(SchedulerInterface):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         step_start_ns = time.monotonic_ns() if self.step_log is not None else 0
         self.current_step += 1
+        if self.policy_file is not None:
+            self._poll_engine_policy()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
