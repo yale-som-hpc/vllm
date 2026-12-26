@@ -6,10 +6,12 @@ scheduler re-reads between steps, so the knobs change without a restart.
     {"bulk_step_budget": 512, "bulk_step_decodes": null, "step_prefill_budget": 2048}
 
 Keys (all optional): bulk_step_budget, bulk_step_decodes, bulk_step_hold_ms,
-step_prefill_budget, step_prefill_contended. An absent key keeps the current
-value; null turns the feature off (null hold_ms restores the default hold).
-Names and ranges match the SOM_BULK_STEP_* / SOM_STEP_PREFILL_* variables, which
-supply the startup values. Unset SOM_ENGINE_POLICY_FILE leaves them fixed.
+step_prefill_budget, step_prefill_contended, bulk_priority_min (the priority at
+and above which a request is bulk; default 1). An absent key keeps the current
+value; null turns the feature off (null hold_ms restores the default hold, null
+bulk_priority_min restores 1). Names and ranges match the SOM_BULK_STEP_*,
+SOM_STEP_PREFILL_* and SOM_BULK_PRIORITY_MIN variables, which supply the startup
+values. Unset SOM_ENGINE_POLICY_FILE leaves them fixed.
 
 The file is checked with os.stat at most every CHECK_INTERVAL_S and parsed only
 when its identity (mtime, inode, size) changes. A file that fails to parse or
@@ -26,7 +28,10 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from vllm.logger import init_logger
-from vllm.v1.core.sched.bulk_step_guard import DEFAULT_HOLD_MS
+from vllm.v1.core.sched.bulk_step_guard import (
+    DEFAULT_BULK_PRIORITY_MIN,
+    DEFAULT_HOLD_MS,
+)
 
 logger = init_logger(__name__)
 
@@ -41,6 +46,7 @@ class SomKnobs:
     bulk_step_hold_ms: float = DEFAULT_HOLD_MS
     step_prefill_budget: int | None = None
     step_prefill_contended: bool = False
+    bulk_priority_min: int = DEFAULT_BULK_PRIORITY_MIN
 
     def as_row(self) -> dict[str, Any]:
         return asdict(self)
@@ -62,6 +68,10 @@ def apply_document(doc: Any, current: SomKnobs) -> SomKnobs:
     for key, value in doc.items():
         if key in ("bulk_step_budget", "bulk_step_decodes", "step_prefill_budget"):
             changes[key] = None if value is None else _integer(key, value, 1)
+        elif key == "bulk_priority_min":
+            changes[key] = (
+                DEFAULT_BULK_PRIORITY_MIN if value is None else _integer(key, value, 1)
+            )
         elif key == "bulk_step_hold_ms":
             if value is None:
                 changes[key] = DEFAULT_HOLD_MS

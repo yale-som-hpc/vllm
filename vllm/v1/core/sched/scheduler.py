@@ -48,7 +48,11 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.sched.bulk_step_guard import DEFAULT_HOLD_MS, BulkStepGuard
+from vllm.v1.core.sched.bulk_step_guard import (
+    DEFAULT_HOLD_MS,
+    BulkStepGuard,
+    bulk_priority_min_from_env,
+)
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.engine_policy import PolicyFile, SomKnobs, apply_document
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -286,6 +290,8 @@ class Scheduler(SchedulerInterface):
         # SOM_BULK_STEP_BUDGET / SOM_BULK_STEP_DECODES: limit bulk work per step
         # while interactive work is present (core/sched/bulk_step_guard.py).
         self.bulk_guard = BulkStepGuard.from_env()
+        # SOM_BULK_PRIORITY_MIN: priority at and above which a request is bulk.
+        self.bulk_priority_min = bulk_priority_min_from_env()
         if self.bulk_guard is not None and not self.priority_classes:
             logger.warning(
                 "SOM_BULK_STEP_BUDGET/SOM_BULK_STEP_DECODES need the priority "
@@ -694,6 +700,7 @@ class Scheduler(SchedulerInterface):
             bulk_step_hold_ms=DEFAULT_HOLD_MS if hold_s is None else hold_s * 1000,
             step_prefill_budget=self.step_prefill_budget,
             step_prefill_contended=contended is not None,
+            bulk_priority_min=self.bulk_priority_min,
         )
 
     def _poll_engine_policy(self, force: bool = False) -> None:
@@ -760,6 +767,7 @@ class Scheduler(SchedulerInterface):
             self.bulk_guard.budget = knobs.bulk_step_budget
             self.bulk_guard.decodes = knobs.bulk_step_decodes
             self.bulk_guard.hold_s = hold_s
+        self.bulk_priority_min = knobs.bulk_priority_min
         self.step_prefill_budget = knobs.step_prefill_budget
         if not (knobs.step_prefill_budget and knobs.step_prefill_contended):
             self.step_prefill_contended = None
@@ -1106,7 +1114,7 @@ class Scheduler(SchedulerInterface):
             if bulk_guard_active:
                 bulk_step_left = guard.budget
                 bulk_decodes_cap = guard.decodes
-                bulk_decodes = sum(1 for r in self.running if r.priority > 0)
+                bulk_decodes = sum(1 for r in self.running if self._is_bulk(r))
 
         # Step prefill budget: with a decode in the step, all prefill shares
         # one pool (see core/sched/step_prefill_budget.py).
@@ -1172,7 +1180,7 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
             )
             is_long_prefill = long_prefill_left is not None and (
-                request.priority > 0
+                self._is_bulk(request)
                 and request.is_prefill_chunk
                 and self._bulk_prefill_is_long(num_new_tokens)
                 if self.long_prefill_by_priority
@@ -1189,7 +1197,7 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = min(num_new_tokens, usable)
             is_bulk_capped = (
                 bulk_step_left is not None
-                and request.priority > 0
+                and self._is_bulk(request)
                 and request.is_prefill_chunk
             )
             if is_bulk_capped:
@@ -1535,7 +1543,7 @@ class Scheduler(SchedulerInterface):
                 # so the pass can reach the interactive requests behind it.
                 return (
                     self.priority_classes
-                    and request.priority > 0
+                    and self._is_bulk(request)
                     and from_queue is not self.kv_holding_waiting
                 )
 
@@ -1607,7 +1615,7 @@ class Scheduler(SchedulerInterface):
                     and long_prefill_left is not None
                     and long_prefill_left <= 0
                     and request_queue is not self.async_kv_waiting
-                    and request.priority > 0
+                    and self._is_bulk(request)
                     and self._bulk_prefill_is_long(
                         request.num_tokens - request.num_computed_tokens
                     )
@@ -1624,7 +1632,7 @@ class Scheduler(SchedulerInterface):
 
                 if (
                     bulk_guard_active
-                    and request.priority > 0
+                    and self._is_bulk(request)
                     and request_queue is not self.async_kv_waiting
                     and (
                         (
@@ -1894,7 +1902,7 @@ class Scheduler(SchedulerInterface):
                     and bulk_guard_active
                     and bulk_decodes_cap is not None
                     and bulk_decodes >= bulk_decodes_cap
-                    and request.priority > 0
+                    and self._is_bulk(request)
                     and not self._holds_kv_blocks(request)
                 ):
                     # Do not start a bulk KV load the decode cap would hold back
@@ -1922,7 +1930,7 @@ class Scheduler(SchedulerInterface):
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     is_long_prefill = long_prefill_left is not None and (
-                        request.priority > 0
+                        self._is_bulk(request)
                         and self._bulk_prefill_is_long(
                             request.num_tokens - num_computed_tokens
                         )
@@ -1945,7 +1953,9 @@ class Scheduler(SchedulerInterface):
                             skip_request(request_queue)
                             continue
                         request_token_budget = min(request_token_budget, usable)
-                    is_bulk_capped = bulk_step_left is not None and request.priority > 0
+                    is_bulk_capped = bulk_step_left is not None and self._is_bulk(
+                        request
+                    )
                     if is_bulk_capped:
                         assert bulk_step_left is not None
                         remaining = request.num_tokens - num_computed_tokens
@@ -2317,7 +2327,7 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
-                    if request.priority > 0:
+                    if self._is_bulk(request):
                         bulk_decodes += 1
                     skip_request(request_queue)
                     continue
@@ -2363,7 +2373,7 @@ class Scheduler(SchedulerInterface):
                 if is_step_capped:
                     assert step_pool is not None
                     step_pool.take(num_new_tokens, request.priority, request.request_id)
-                if request.priority > 0:
+                if self._is_bulk(request):
                     bulk_decodes += 1
                 request.status = RequestStatus.RUNNING
                 request.num_blocked_skips = 0
@@ -4191,10 +4201,15 @@ class Scheduler(SchedulerInterface):
             return request.request_id in self.finished_recving_kv_req_ids
         return request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
 
+    def _is_bulk(self, request: Request) -> bool:
+        """Priority at or above SOM_BULK_PRIORITY_MIN. Priorities between 0 and
+        that are ordered in the queue but neither trigger nor suffer the caps."""
+        return request.priority >= self.bulk_priority_min
+
     def _bulk_present(self) -> bool:
-        """Whether a priority > 0 request is running or waiting."""
+        """Whether a bulk request is running or waiting."""
         return any(
-            r.priority > 0
+            self._is_bulk(r)
             for r in itertools.chain(
                 self.running,
                 self.kv_holding_waiting,
@@ -4228,7 +4243,7 @@ class Scheduler(SchedulerInterface):
         if max_skips and request.num_blocked_skips >= max_skips:
             return False
         if self.priority_classes:
-            return request.priority > 0
+            return self._is_bulk(request)
         min_remaining = (
             self.scheduler_config.long_prefill_token_threshold
             or self.long_prefill_budget
