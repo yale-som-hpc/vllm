@@ -330,3 +330,46 @@ def test_finishing_decode_does_not_count_as_a_decode(monkeypatch):
     scheduler._needs_no_more_steps = lambda request: request.request_id == "chat0"
     add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1)
     assert run()["agent0"] == 6000
+
+
+def contended(monkeypatch, hold_ms=None):
+    monkeypatch.setenv("SOM_STEP_PREFILL_CONTENDED", "1")
+    if hold_ms is None:
+        monkeypatch.delenv("SOM_BULK_STEP_HOLD_MS", raising=False)
+    scheduler, run = make(monkeypatch, step=1700)
+    if hold_ms is not None:
+        scheduler.step_prefill_contended.hold_s = hold_ms / 1000
+    clock = [0.0]
+    scheduler.step_prefill_contended.clock = lambda: clock[0]
+    return scheduler, run, clock
+
+
+def test_contended_flag_unset_keeps_the_pool_always_on(monkeypatch):
+    monkeypatch.delenv("SOM_STEP_PREFILL_CONTENDED", raising=False)
+    assert make(monkeypatch, step=1700)[0].step_prefill_contended is None
+
+
+def test_lone_interactive_owner_is_never_capped(monkeypatch):
+    scheduler, run, _ = contended(monkeypatch)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1)
+    assert run()["agent0"] == 6000
+
+
+def test_priority_one_request_turns_the_cap_on_and_hold_expires(monkeypatch):
+    scheduler, run, clock = contended(monkeypatch, hold_ms=500)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    add(scheduler, "bulk", 1, 20, BULK, max_tokens=1)
+    run()
+    add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1)
+    run()
+    assert run.last["prefill"]["agent0"] == 1700  # bulk finished; hold keeps cap
+    clock[0] = 0.2
+    run()
+    assert run.last["prefill"]["agent0"] == 1700
+    clock[0] = 1.0  # hold over, no priority > 0 request left
+    run()
+    assert run.last["prefill"]["agent0"] == 6000 - 3400
+    add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1, first=1)
+    assert run()["agent1"] == 6000

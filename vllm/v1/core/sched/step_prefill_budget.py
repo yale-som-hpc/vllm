@@ -18,12 +18,17 @@ never add.
   budget still advances. The excess is reported as an overrun.
 * Decodes are never limited. With no decode in the step nothing is limited.
 
-Unset leaves the scheduler unchanged.
+With SOM_STEP_PREFILL_CONTENDED=1 the cap applies only while a priority > 0
+request is present (see ContendedHold). Unset leaves the scheduler unchanged.
 """
 
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Callable
+
+from vllm.v1.core.sched.bulk_step_guard import DEFAULT_HOLD_MS, HOLD_ENV, _read
 
 BUDGET_ENV = "SOM_STEP_PREFILL_BUDGET"
 
@@ -111,3 +116,37 @@ class StepPrefillPool:
                 if request_id == self.oldest_id and tokens > max(before, 0)
                 else OVERRUN_SPEC_PADDING
             )
+
+
+CONTENDED_ENV = "SOM_STEP_PREFILL_CONTENDED"
+
+
+class ContendedHold:
+    """With SOM_STEP_PREFILL_CONTENDED=1 the step pool applies only while other
+    work shares the engine: a priority > 0 request is running or waiting, or
+    was `SOM_BULK_STEP_HOLD_MS` ago (the bulk guard's hold). A lone owner's
+    work is never capped."""
+
+    def __init__(
+        self,
+        hold_s: float = DEFAULT_HOLD_MS / 1000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.hold_s = hold_s
+        self.clock = clock
+        self.last_bulk: float | None = None
+
+    @classmethod
+    def from_env(cls) -> ContendedHold | None:
+        if os.environ.get(CONTENDED_ENV, "").strip() != "1":
+            return None
+        hold_ms = _read(HOLD_ENV, float, 0)
+        return cls(DEFAULT_HOLD_MS / 1000 if hold_ms is None else hold_ms / 1000)
+
+    def active(self, bulk_now: bool) -> bool:
+        """Whether the pool applies this step. Call once per step."""
+        now = self.clock()
+        if bulk_now:
+            self.last_bulk = now
+            return True
+        return self.last_bulk is not None and now - self.last_bulk < self.hold_s

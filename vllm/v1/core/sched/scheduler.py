@@ -67,6 +67,7 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.step_prefill_budget import (
+    ContendedHold,
     StepPrefillPool,
     step_prefill_budget_from_env,
 )
@@ -293,6 +294,11 @@ class Scheduler(SchedulerInterface):
         # SOM_STEP_PREFILL_BUDGET: cap the total prefill tokens of a step that
         # has a decode, priority 0 included (core/sched/step_prefill_budget.py).
         self.step_prefill_budget = step_prefill_budget_from_env()
+        # SOM_STEP_PREFILL_CONTENDED=1: only while a priority > 0 request is
+        # present, so a lone owner is never capped.
+        self.step_prefill_contended = (
+            ContendedHold.from_env() if self.step_prefill_budget else None
+        )
         # Running summary of the waiting requests, read by make_stats().
         self.queued_workload_tally: QueuedWorkloadTally | None = None
         if collect_stats and self.observability_config.enable_logging_iteration_details:
@@ -1012,10 +1018,19 @@ class Scheduler(SchedulerInterface):
         # Step prefill budget: with a decode in the step, all prefill shares
         # one pool (see core/sched/step_prefill_budget.py).
         step_pool: StepPrefillPool | None = None
-        if self.step_prefill_budget is not None and any(
-            not r.is_prefill_chunk and not self._needs_no_more_steps(r)
-            for r in self.running
-        ):
+        step_decode = False
+        if self.step_prefill_budget is not None:
+            # Evaluated every step so the hold timer sees each bulk request.
+            contended = (
+                self.step_prefill_contended is None
+                or self.step_prefill_contended.active(self._bulk_present())
+            )
+            step_decode = contended and any(
+                not r.is_prefill_chunk and not self._needs_no_more_steps(r)
+                for r in self.running
+            )
+        if step_decode:
+            assert self.step_prefill_budget is not None
             demand, oldest_id = self._interactive_prefill_demand(
                 self.step_prefill_budget
             )
@@ -4082,6 +4097,18 @@ class Scheduler(SchedulerInterface):
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids
         return request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+
+    def _bulk_present(self) -> bool:
+        """Whether a priority > 0 request is running or waiting."""
+        return any(
+            r.priority > 0
+            for r in itertools.chain(
+                self.running,
+                self.kv_holding_waiting,
+                self.waiting,
+                self.async_kv_waiting,
+            )
+        )
 
     def _interactive_decode_running(self) -> bool:
         """Whether a priority <= 0 request is running in decode."""
