@@ -153,8 +153,28 @@ class AllBlocksCleared(KVCacheEvent):
     pass
 
 
+class RequestStarted(KVCacheEvent):
+    """The engine committed this request's first nonempty compute (SOM_START_EVENTS=1).
+
+    Published at the end of the scheduling step that granted it, not when that
+    step's output returns. `request_id` is the id the gateway sent (the engine's
+    own prefix and suffix removed). `seq` rises by one per event within an engine
+    `epoch` (the engine's wall-clock start in ns), so a gap in it means events
+    were lost. `scheduled_ns` is the engine's time.monotonic_ns() at publication.
+    """
+
+    rank: int
+    epoch: int
+    seq: int
+    request_id: str
+    scheduled_ns: int
+
+    def __hash__(self) -> int:
+        return hash((self.epoch, self.seq))
+
+
 class KVEventBatch(EventBatch):
-    events: list[BlockStored | BlockRemoved | AllBlocksCleared]
+    events: list[BlockStored | BlockRemoved | AllBlocksCleared | RequestStarted]
 
 
 class KVEventAggregator:

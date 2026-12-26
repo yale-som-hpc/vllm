@@ -243,6 +243,10 @@ class Request:
         # The number of times this request has been preempted by the scheduler.
         self.num_preemptions = 0
 
+        # A start event was published for this request (SOM_START_EVENTS): once per
+        # request, so preemption and resumption do not repeat it.
+        self.start_announced = False
+
         # Waiting-pass steps this request was skipped because it could not be
         # scheduled (long_prefill_skip_blocked); reset when it is scheduled.
         self.num_blocked_skips = 0

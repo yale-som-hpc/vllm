@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -23,7 +24,11 @@ from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
-from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_events import (
+    EventPublisherFactory,
+    KVEventBatch,
+    RequestStarted,
+)
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
@@ -105,7 +110,7 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
-from vllm.v1.metrics.step_log import StepLog
+from vllm.v1.metrics.step_log import StepLog, parse_request_id
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
@@ -196,6 +201,15 @@ class Scheduler(SchedulerInterface):
             self.kv_events_config is not None
             and self.kv_events_config.enable_kv_cache_events
         )
+        # SOM_START_EVENTS=1: publish a RequestStarted event on the KV event stream
+        # when a step commits a request's first compute. Needs enable_kv_cache_events;
+        # independent of the step log.
+        self.start_events = os.environ.get("SOM_START_EVENTS") == "1"
+        if self.start_events and not self.enable_kv_cache_events:
+            logger.warning("SOM_START_EVENTS=1 needs kv events enabled; ignored")
+            self.start_events = False
+        self.start_events_epoch = time.time_ns()
+        self.start_events_seq = 0
         # Pooling and diffusion models do not append a sampled token after
         # prefill, so they should not reserve one context slot while scheduling.
         self.num_sampled_tokens_per_step = (
@@ -2705,6 +2719,8 @@ class Scheduler(SchedulerInterface):
             hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if self.start_events:
+            self._publish_starts(scheduler_output)
         if (
             self.skip_idle_steps
             and not total_num_scheduled_tokens
@@ -2712,6 +2728,34 @@ class Scheduler(SchedulerInterface):
         ):
             self._idle_step = scheduler_output
         return scheduler_output
+
+    def _publish_starts(self, scheduler_output: SchedulerOutput) -> None:
+        """Announce the requests whose first nonempty compute this step committed. Never
+        raises and never waits: a failure drops the announcement."""
+        try:
+            events = []
+            now_ns = time.monotonic_ns()
+            for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+                request = self.requests.get(req_id)
+                if num_tokens <= 0 or request is None or request.start_announced:
+                    continue
+                request.start_announced = True
+                self.start_events_seq += 1
+                events.append(
+                    RequestStarted(
+                        rank=self.parallel_config.data_parallel_index,
+                        epoch=self.start_events_epoch,
+                        seq=self.start_events_seq,
+                        request_id=parse_request_id(req_id)[0],
+                        scheduled_ns=now_ns,
+                    )
+                )
+            if events:
+                self.kv_event_publisher.publish(
+                    KVEventBatch(ts=time.time(), events=events)
+                )
+        except Exception:
+            logger.exception("start event publish failed")
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
