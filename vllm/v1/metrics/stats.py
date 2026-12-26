@@ -234,6 +234,7 @@ WAITING_EXIT_REASONS = (
     "mamba_split_zero",
     "kv_alloc_fail",
     "bulk_blocked",
+    "bulk_guard",
     "other",
 )
 
@@ -242,6 +243,7 @@ WAITING_SKIP_REASONS = (
     "kv_alloc_fail",
     "mamba_split_zero",
     "long_budget",
+    "bulk_guard",
 )
 
 

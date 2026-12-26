@@ -48,6 +48,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.bulk_step_guard import BulkStepGuard
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -276,6 +277,15 @@ class Scheduler(SchedulerInterface):
             self.long_prefill_budget > 0 or self.long_prefill_decode_budget > 0
         )
         self.long_prefill_skip_blocked = self.scheduler_config.long_prefill_skip_blocked
+        # SOM_BULK_STEP_BUDGET / SOM_BULK_STEP_DECODES: limit bulk work per step
+        # while interactive work is present (core/sched/bulk_step_guard.py).
+        self.bulk_guard = BulkStepGuard.from_env()
+        if self.bulk_guard is not None and not self.priority_classes:
+            logger.warning(
+                "SOM_BULK_STEP_BUDGET/SOM_BULK_STEP_DECODES need the priority "
+                "scheduling policy; ignored."
+            )
+            self.bulk_guard = None
         # Running summary of the waiting requests, read by make_stats().
         self.queued_workload_tally: QueuedWorkloadTally | None = None
         if collect_stats and self.observability_config.enable_logging_iteration_details:
@@ -659,6 +669,12 @@ class Scheduler(SchedulerInterface):
                 "long_prefill_budget must be at least the prefill chunk "
                 f"alignment ({alignment})."
             )
+        guard = self.bulk_guard
+        if guard is not None and guard.budget is not None and guard.budget < alignment:
+            raise ValueError(
+                "SOM_BULK_STEP_BUDGET must be at least the prefill chunk "
+                f"alignment ({alignment})."
+            )
         if config.disable_chunked_mm_input:
             raise ValueError(
                 "disable_chunked_mm_input is not supported with a prefill chunk "
@@ -950,6 +966,25 @@ class Scheduler(SchedulerInterface):
             alignment = self.prefill_chunk_alignment
             long_prefill_left = self.long_prefill_budget // alignment * alignment
 
+        # Bulk step guard: while interactive work is present, all bulk prefill
+        # shares `bulk_step_left` tokens and new bulk admissions stop at
+        # `bulk_decodes_cap` running bulk decodes.
+        bulk_step_left: int | None = None
+        bulk_decodes = 0
+        bulk_decodes_cap: int | None = None
+        bulk_deferred = 0
+        bulk_admits_blocked = 0
+        bulk_guard_active = False
+        guard = self.bulk_guard
+        if guard is not None:
+            bulk_guard_active = guard.active(self._interactive_present())
+            if bulk_guard_active:
+                bulk_step_left = guard.budget
+                bulk_decodes_cap = guard.decodes
+                bulk_decodes = sum(
+                    1 for r in self.running if r.priority > 0 and not r.is_prefill_chunk
+                )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -999,6 +1034,20 @@ class Scheduler(SchedulerInterface):
             if is_long_prefill:
                 assert long_prefill_left is not None
                 usable = self._long_prefill_usable(num_new_tokens, long_prefill_left)
+                if usable <= 0:
+                    req_index += 1
+                    continue
+                num_new_tokens = min(num_new_tokens, usable)
+            is_bulk_capped = (
+                bulk_step_left is not None
+                and request.priority > 0
+                and request.is_prefill_chunk
+            )
+            if is_bulk_capped:
+                assert bulk_step_left is not None
+                wanted = min(num_new_tokens, token_budget, input_budget - draft_slots)
+                usable = self._long_prefill_usable(num_new_tokens, bulk_step_left)
+                bulk_deferred += wanted - min(wanted, max(usable, 0))
                 if usable <= 0:
                     req_index += 1
                     continue
@@ -1204,6 +1253,9 @@ class Scheduler(SchedulerInterface):
             if is_long_prefill:
                 assert long_prefill_left is not None
                 long_prefill_left -= num_new_tokens
+            if is_bulk_capped:
+                assert bulk_step_left is not None
+                bulk_step_left -= num_new_tokens
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1398,6 +1450,32 @@ class Scheduler(SchedulerInterface):
                         exit_reason = "bulk_blocked"
                         break
                     count_skip("long_budget")
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    bulk_guard_active
+                    and request.priority > 0
+                    and request_queue is not self.async_kv_waiting
+                    and (
+                        (
+                            bulk_decodes_cap is not None
+                            and bulk_decodes >= bulk_decodes_cap
+                        )
+                        or (bulk_step_left is not None and bulk_step_left <= 0)
+                    )
+                ):
+                    # The guard's bulk limits are used up for this step. Stop
+                    # before the prefix-cache and connector lookups.
+                    bulk_admits_blocked += 1
+                    bulk_deferred += min(
+                        request.num_tokens - request.num_computed_tokens,
+                        token_budget,
+                    )
+                    if stops_on_blocked_bulk(request, request_queue):
+                        exit_reason = "bulk_guard"
+                        break
+                    count_skip("bulk_guard")
                     skip_request(request_queue)
                     continue
 
@@ -1610,6 +1688,7 @@ class Scheduler(SchedulerInterface):
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
                 is_long_prefill = False
+                is_bulk_capped = False
 
                 # SWA bounded replay: recompute the tail of the hit without
                 # rewriting its cached KV. An async load replays once the KV
@@ -1674,6 +1753,23 @@ class Scheduler(SchedulerInterface):
                             skip_request(request_queue)
                             continue
                         request_token_budget = min(request_token_budget, usable)
+                    is_bulk_capped = bulk_step_left is not None and request.priority > 0
+                    if is_bulk_capped:
+                        assert bulk_step_left is not None
+                        remaining = request.num_tokens - num_computed_tokens
+                        usable = self._long_prefill_usable(remaining, bulk_step_left)
+                        bulk_deferred += min(request_token_budget, remaining) - min(
+                            request_token_budget, max(usable, 0)
+                        )
+                        if usable <= 0:
+                            bulk_admits_blocked += 1
+                            if stops_on_blocked_bulk(request, request_queue):
+                                exit_reason = "bulk_guard"
+                                break
+                            count_skip("bulk_guard")
+                            skip_request(request_queue)
+                            continue
+                        request_token_budget = min(request_token_budget, usable)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -1707,7 +1803,7 @@ class Scheduler(SchedulerInterface):
                             <= self.max_model_len
                         ):
                             if padded_num_tokens > request_token_budget:
-                                if is_long_prefill:
+                                if is_long_prefill or is_bulk_capped:
                                     # The long-prefill cap made it unschedulable,
                                     # not the step: let later requests in.
                                     count_skip("long_budget")
@@ -2015,6 +2111,16 @@ class Scheduler(SchedulerInterface):
                 if is_long_prefill:
                     assert long_prefill_left is not None
                     long_prefill_left -= num_new_tokens
+                if is_bulk_capped:
+                    assert bulk_step_left is not None
+                    bulk_step_left -= num_new_tokens
+                if (
+                    bulk_decodes_cap is not None
+                    and request.priority > 0
+                    and num_computed_tokens + num_new_tokens >= request.num_tokens
+                ):
+                    # Finishes its prompt this step, so it decodes from the next.
+                    bulk_decodes += 1
                 request.status = RequestStatus.RUNNING
                 request.num_blocked_skips = 0
                 request.num_computed_tokens = num_computed_tokens
@@ -2228,6 +2334,9 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.get_num_free_blocks(),
                 num_running,
                 num_waiting,
+                guard_active=bulk_guard_active if self.bulk_guard else None,
+                bulk_deferred=bulk_deferred,
+                bulk_admits_blocked=bulk_admits_blocked,
             )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -3778,6 +3887,17 @@ class Scheduler(SchedulerInterface):
             queue and queue.peek_request().priority <= 0
             for queue in (self.kv_holding_waiting, self.waiting)
         ) or any(r.priority <= 0 and r.is_prefill_chunk for r in self.running)
+
+    def _interactive_present(self) -> bool:
+        """Whether a priority <= 0 request is running or waiting."""
+        return any(
+            queue and queue.peek_request().priority <= 0
+            for queue in (
+                self.kv_holding_waiting,
+                self.waiting,
+                self.async_kv_waiting,
+            )
+        ) or any(r.priority <= 0 for r in self.running)
 
     def _interactive_decode_running(self) -> bool:
         """Whether a priority <= 0 request is running in decode."""

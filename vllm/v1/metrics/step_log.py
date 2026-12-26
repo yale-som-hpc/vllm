@@ -194,6 +194,9 @@ class StepLog:
         free_blocks: int,
         num_running: int,
         num_waiting: int,
+        guard_active: bool | None = None,
+        bulk_deferred: int = 0,
+        bulk_admits_blocked: int = 0,
     ) -> None:
         """Call after the output is built and before computed tokens advance."""
         tokens = scheduler_output.num_scheduled_tokens
@@ -253,6 +256,9 @@ class StepLog:
             preemptions=self.preemptions,
             running=num_running,
             waiting=num_waiting,
+            guard_active=guard_active,
+            bulk_deferred=bulk_deferred,
+            bulk_admits_blocked=bulk_admits_blocked,
             host_load_blocks=None,
             host_load_bytes=None,
         )

@@ -11580,6 +11580,7 @@ def test_long_prefill_budget_validation():
                 disable_chunked_mm_input=False,
             ),
             need_mamba_block_aligned_split=False,
+            bulk_guard=None,
         )
         Scheduler._validate_prefill_chunk_alignment(fake)
 
