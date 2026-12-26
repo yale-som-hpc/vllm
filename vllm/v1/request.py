@@ -6,7 +6,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import torch
@@ -429,12 +429,26 @@ class Request:
         self.prefill_stats = None
         return prefill_stats
 
+    # SOM_QUEUE_PRIORITY_MAX / policy key queue_priority_max: priorities at and
+    # above this share one queue order (arrival), so a request tagged over-share
+    # at dispatch is not overtaken by later in-share ones. None leaves the
+    # order by priority alone. Process-wide: one scheduler owns the waiting
+    # queues of an engine process, and sets this.
+    queue_priority_max: ClassVar[int | None] = None
+
+    @property
+    def queue_order(self) -> int:
+        """The priority the waiting queue and preemption order by. `priority`
+        itself stays the dispatched value, which the bulk guard and pools read."""
+        cap = Request.queue_priority_max
+        return self.priority if cap is None else min(self.priority, cap)
+
     def __lt__(self, other: "Request") -> bool:
-        """Compare two requests based on priority, arrival time, and request ID.
-        Used in priority scheduling.
+        """Compare two requests based on queue order, arrival time, and request
+        ID. Used in priority scheduling.
         """
-        if self.priority != other.priority:
-            return self.priority < other.priority
+        if self.queue_order != other.queue_order:
+            return self.queue_order < other.queue_order
         if self.arrival_time != other.arrival_time:
             return self.arrival_time < other.arrival_time
         if self.request_id != other.request_id:

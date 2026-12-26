@@ -32,6 +32,7 @@ BUDGET_ENV = "SOM_BULK_STEP_BUDGET"
 DECODES_ENV = "SOM_BULK_STEP_DECODES"
 HOLD_ENV = "SOM_BULK_STEP_HOLD_MS"
 BULK_PRIORITY_MIN_ENV = "SOM_BULK_PRIORITY_MIN"
+QUEUE_PRIORITY_MAX_ENV = "SOM_QUEUE_PRIORITY_MAX"
 DEFAULT_HOLD_MS = 500.0
 DEFAULT_BULK_PRIORITY_MIN = 1
 
@@ -52,6 +53,11 @@ def _read(name: str, cast: Callable[[str], float], minimum: float) -> float | No
 def bulk_priority_min_from_env() -> int:
     value = _read(BULK_PRIORITY_MIN_ENV, int, 1)
     return DEFAULT_BULK_PRIORITY_MIN if value is None else int(value)
+
+
+def queue_priority_max_from_env() -> int | None:
+    value = _read(QUEUE_PRIORITY_MAX_ENV, int, 0)
+    return None if value is None else int(value)
 
 
 class BulkStepGuard:

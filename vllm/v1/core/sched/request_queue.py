@@ -76,6 +76,10 @@ class RequestQueue(ABC):
         """Iterate over the queue in any order, without the cost of ordering."""
         return iter(self)
 
+    def reorder(self) -> None:
+        """Restore the queue order after the requests' order keys changed."""
+        return None
+
 
 class FCFSRequestQueue(deque[Request], RequestQueue):
     """A first-come-first-served queue that supports deque operations."""
@@ -137,7 +141,8 @@ class PriorityRequestQueue(RequestQueue):
     """A priority queue that supports heap operations.
 
     Respects the ordering defined in the Request class, where
-    requests with a smaller value of `priority` are processed first.
+    requests with a smaller `queue_order` (their `priority`, capped by
+    `Request.queue_priority_max`) are processed first.
     If multiple requests have the same priority, the one with the earlier
     `arrival_time` is processed first.
     """
@@ -204,6 +209,9 @@ class PriorityRequestQueue(RequestQueue):
     def iter_unordered(self) -> Iterator[Request]:
         return iter(self._heap)
 
+    def reorder(self) -> None:
+        heapq.heapify(self._heap)
+
 
 class TalliedRequestQueue(RequestQueue):
     """A queue that reports the requests entering and leaving it to a tally."""
@@ -255,6 +263,9 @@ class TalliedRequestQueue(RequestQueue):
 
     def iter_unordered(self) -> Iterator[Request]:
         return self._queue.iter_unordered()
+
+    def reorder(self) -> None:
+        self._queue.reorder()
 
 
 def create_request_queue(

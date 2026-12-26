@@ -52,6 +52,7 @@ from vllm.v1.core.sched.bulk_step_guard import (
     DEFAULT_HOLD_MS,
     BulkStepGuard,
     bulk_priority_min_from_env,
+    queue_priority_max_from_env,
 )
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.engine_policy import PolicyFile, SomKnobs, apply_document
@@ -292,6 +293,11 @@ class Scheduler(SchedulerInterface):
         self.bulk_guard = BulkStepGuard.from_env()
         # SOM_BULK_PRIORITY_MIN: priority at and above which a request is bulk.
         self.bulk_priority_min = bulk_priority_min_from_env()
+        # SOM_QUEUE_PRIORITY_MAX: priorities at and above it share one queue
+        # order (arrival). Only the order; _is_bulk and the pools keep reading
+        # request.priority.
+        self.queue_priority_max = queue_priority_max_from_env()
+        Request.queue_priority_max = self.queue_priority_max
         if self.bulk_guard is not None and not self.priority_classes:
             logger.warning(
                 "SOM_BULK_STEP_BUDGET/SOM_BULK_STEP_DECODES need the priority "
@@ -701,6 +707,7 @@ class Scheduler(SchedulerInterface):
             step_prefill_budget=self.step_prefill_budget,
             step_prefill_contended=contended is not None,
             bulk_priority_min=self.bulk_priority_min,
+            queue_priority_max=self.queue_priority_max,
         )
 
     def _poll_engine_policy(self, force: bool = False) -> None:
@@ -768,6 +775,16 @@ class Scheduler(SchedulerInterface):
             self.bulk_guard.decodes = knobs.bulk_step_decodes
             self.bulk_guard.hold_s = hold_s
         self.bulk_priority_min = knobs.bulk_priority_min
+        if knobs.queue_priority_max != self.queue_priority_max:
+            self.queue_priority_max = Request.queue_priority_max = (
+                knobs.queue_priority_max
+            )
+            for queue in (
+                self.waiting,
+                self.kv_holding_waiting,
+                self.async_kv_waiting,
+            ):
+                queue.reorder()
         self.step_prefill_budget = knobs.step_prefill_budget
         if not (knobs.step_prefill_budget and knobs.step_prefill_contended):
             self.step_prefill_contended = None
@@ -1321,11 +1338,13 @@ class Scheduler(SchedulerInterface):
                         break
 
                     # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
+                    # Preempt the request that would queue last: the same
+                    # order the waiting queue uses (queue_order, then arrival),
+                    # so a victim re-enters behind the requests it yielded to.
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
                             self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
+                            key=lambda r: (r.queue_order, r.arrival_time),
                         )
                     else:
                         preempted_req = self.running[-1]
@@ -1541,10 +1560,13 @@ class Scheduler(SchedulerInterface):
                 # it only reorders bulk against bulk. Only the head of
                 # kv_holding_waiting, which is drained before them, is skipped
                 # so the pass can reach the interactive requests behind it.
+                # Not so when queue_priority_max puts non-bulk requests in the
+                # bulk request's order class: then the pass skips it as well.
                 return (
                     self.priority_classes
                     and self._is_bulk(request)
                     and from_queue is not self.kv_holding_waiting
+                    and not self._order_spans_bulk_boundary()
                 )
 
             num_async_kv_loads = 0
@@ -4141,19 +4163,35 @@ class Scheduler(SchedulerInterface):
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
 
+    def _order_spans_bulk_boundary(self) -> bool:
+        """Whether queue_priority_max puts a non-bulk request in the same order
+        class as a bulk one, so the queue head says nothing about what is
+        behind it."""
+        cap = self.queue_priority_max
+        return cap is not None and cap < self.bulk_priority_min
+
+    def _queue_has_interactive(self, queue: RequestQueue) -> bool:
+        """Whether a priority <= 0 request is in a queue."""
+        if not queue:
+            return False
+        # Priority dominates the queue order, so a head with priority > 0 means
+        # the whole queue is bulk. With queue_priority_max 0 it dominates
+        # nothing: scan.
+        if self.queue_priority_max == 0:
+            return any(r.priority <= 0 for r in queue.iter_unordered())
+        return queue.peek_request().priority <= 0
+
     def _interactive_prefill_pending(self) -> bool:
         """Whether a priority <= 0 request is waiting or still prefilling."""
-        # Priority dominates the queue order, so a head with priority > 0 means
-        # the whole queue is bulk.
         return any(
-            queue and queue.peek_request().priority <= 0
+            self._queue_has_interactive(queue)
             for queue in (self.kv_holding_waiting, self.waiting)
         ) or any(r.priority <= 0 and r.is_prefill_chunk for r in self.running)
 
     def _interactive_present(self) -> bool:
         """Whether a priority <= 0 request is running or waiting."""
         return any(
-            queue and queue.peek_request().priority <= 0
+            self._queue_has_interactive(queue)
             for queue in (
                 self.kv_holding_waiting,
                 self.waiting,
