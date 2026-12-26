@@ -134,16 +134,29 @@ def _load_v2_logitsprocs_by_fqcns(
     return classes
 
 
+def _som_builtin_logitsprocs() -> list[type[LogitsProcessor]]:
+    """Fork built-ins that are registered only when their env gate is set."""
+    from vllm.v1.worker.gpu.sample.logits_processor.forced_tokens import (
+        ForcedTokens,
+        forced_decode_enabled,
+    )
+
+    return [ForcedTokens] if forced_decode_enabled() else []
+
+
 def _load_v2_logitsprocs(
     logits_processors: Sequence[str | type] | None,
 ) -> list[type[LogitsProcessor]]:
     """Load all custom logits processors for the V2 model runner.
 
     Combines installed plugins (validated as V2 processors) with the
-    user-specified list of processor types and FQCN strings.
+    user-specified list of processor types and FQCN strings, then the
+    env-gated fork built-ins (SOM_FORCED_DECODE=1 adds ForcedTokens).
     """
-    return _load_v2_logitsprocs_plugins() + _load_v2_logitsprocs_by_fqcns(
-        logits_processors or ()
+    return (
+        _load_v2_logitsprocs_plugins()
+        + _load_v2_logitsprocs_by_fqcns(logits_processors or ())
+        + _som_builtin_logitsprocs()
     )
 
 
