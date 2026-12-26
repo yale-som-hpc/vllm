@@ -7,7 +7,8 @@ import time
 
 import pytest
 
-from vllm.v1.metrics.step_log import gateway_request_id
+from vllm.v1.metrics import step_log as step_log_module
+from vllm.v1.metrics.step_log import gateway_request_id, parse_request_id
 from vllm.v1.outputs import ModelRunnerOutput
 
 from .utils import create_requests, create_scheduler
@@ -53,6 +54,44 @@ def test_gateway_request_id():
     assert gateway_request_id(f"chatcmpl-{UUID}-1a2b3c4d") == UUID
     assert gateway_request_id(UUID) == UUID
     assert gateway_request_id("other-id") == "other-id"
+
+
+def test_unusual_request_ids():
+    assert parse_request_id(f"chatcmpl-{UUID}_2-1a2b3c4d") == (UUID, 2, True)
+    assert parse_request_id("not-a-uuid") == ("not-a-uuid", None, False)
+
+
+def test_a_bad_row_is_dropped_alone_and_the_queue_is_bounded(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOM_STEP_LOG", str(tmp_path / "s.jsonl"))
+    log = create_scheduler().step_log
+    log.put(dict(type="x", v=float("nan")))
+    log.put(dict(type="x", v=object()))
+    log.put(dict(type="ok", v=1))
+    log.flush()
+    assert log.dropped == 2
+    assert [r["type"] for r in _read(tmp_path / "s.jsonl")] == ["meta", "ok"]
+    monkeypatch.setattr(step_log_module, "MAX_QUEUED", 3)
+    for i in range(5):
+        log.put((i,), join=bool(i % 2))
+    assert len(log._rows) + len(log._joins) == 3 and log.dropped == 4
+    log.close()
+
+
+def test_shutdown_flushes_and_writes_rows_for_running_requests(monkeypatch, tmp_path):
+    path = tmp_path / "s.jsonl"
+    monkeypatch.setenv("SOM_STEP_LOG", str(path))
+    scheduler = create_scheduler(max_num_batched_tokens=64, max_num_seqs=4)
+    requests = create_requests(num_requests=1, num_tokens=100, max_tokens=50)
+    _run(scheduler, requests, steps=3)
+    scheduler.shutdown()
+    rows = _read(path)
+    (req,) = [r for r in rows if r["type"] == "req"]
+    assert req["finish_ns"] is None and req["status"] == "RUNNING"
+    assert all(
+        r["ready_ns"] is not None and r["start_ns"] <= r["ready_ns"] <= r["end_ns"]
+        for r in rows
+        if r["type"] == "step"
+    )
 
 
 def test_off_by_default(monkeypatch):

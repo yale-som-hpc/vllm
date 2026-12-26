@@ -1680,6 +1680,8 @@ class Scheduler(SchedulerInterface):
                             request, num_computed_tokens, window_loaded
                         )
                         num_computed_tokens -= num_replay_tokens
+                        if self.step_log is not None and num_replay_tokens:
+                            self.step_log.on_replay(request, num_replay_tokens)
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
@@ -2887,9 +2889,10 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        ready_ns = time.monotonic_ns() if self.step_log is not None else 0
         outputs = self._update_from_output(scheduler_output, model_runner_output)
         if self.step_log is not None:
-            self.step_log.on_output(scheduler_output, model_runner_output)
+            self.step_log.on_output(scheduler_output, model_runner_output, ready_ns)
         return outputs
 
     def _update_from_output(
@@ -4282,6 +4285,12 @@ class Scheduler(SchedulerInterface):
         if self.ec_connector is not None:
             self.ec_connector.shutdown()
 
+        if self.step_log is not None:
+            # Running requests get their rows, then everything queued is written.
+            for request in list(self.requests.values()):
+                self.step_log.on_finish(request, unfinished=True)
+            self.step_log.close()
+
         logger.debug_once("[shutdown] Scheduler: complete")
 
     ########################################################################
@@ -4489,6 +4498,8 @@ class Scheduler(SchedulerInterface):
         )
         if num_replay_tokens > 0:
             request.num_computed_tokens -= num_replay_tokens
+            if self.step_log is not None:
+                self.step_log.on_replay(request, num_replay_tokens)
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)

@@ -14,10 +14,15 @@ Files, all JSON lines of numbers and short strings, never prompts or tokens:
   [request_id, phase, q, h, emitted]. This is the join table for the pilot.
 
 A step is keyed by (rank, epoch, it). `it` counts steps that scheduled tokens.
-`start_ns` is when `schedule()` was entered and `end_ns` is when the step's
-output was processed; with async scheduling the next step's `start_ns` falls
-inside it. Times are `time.monotonic_ns()` of the engine process; `epoch` is
-its wall-clock start in ns, so a restarted engine never repeats a key.
+`start_ns` is when `schedule()` was entered, `ready_ns` when the step's output reached
+the scheduler, and `end_ns` when the scheduler finished processing it, so
+`end_ns - ready_ns` is scheduler CPU time. With async scheduling the next step's
+`start_ns` falls inside the
+previous step. In a saturated period fit step time on the gap between consecutive
+`ready_ns`, or on the `gpu` rows' `elapsed_ms`, not on `end_ns - start_ns`. Times are
+`time.monotonic_ns()` of the engine process; `epoch` is its wall-clock start in ns, so a
+restarted engine never repeats a key. Every row goes through one bounded queue;
+rows that cannot be queued or encoded are counted in `StepLog.dropped`.
 
 q is the tokens scheduled for a request in the step, h the tokens it had
 computed before the step. A request is prefill if it is new to the batch or
@@ -28,6 +33,7 @@ decode. The exact prefill pair sum is sum(q*h) + (sum(q*q) + sum(q)) / 2.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -49,25 +55,39 @@ MAX_QUEUED = (
 )
 MAX_OPEN_STEPS = 4096
 
-# The gateway sends a uuid4 as the request id. The chat endpoint prefixes it
-# with "chatcmpl-" and the engine core appends "-<8 hex>".
+# The gateway sends a uuid (uuid4, or uuid5 under SOM_LOOP=shadow) as the request
+# id. The chat endpoint prefixes it with "chatcmpl-", appends "_<i>" to each of
+# n > 1 choices, and the engine core appends "-<8 hex>".
 _GATEWAY_ID = re.compile(
     r"^(?:chatcmpl-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
-    r"(?:-[0-9a-f]{8})?$"
+    r"(?:_(\d+))?(?:-[0-9a-f]{8})?$"
 )
 
 
-def gateway_request_id(engine_id: str) -> str:
-    """The id the gateway sent, if the engine's id wraps one; else the engine's own."""
+def parse_request_id(engine_id: str) -> tuple[str, int | None, bool]:
+    """(the id the gateway sent, the n > 1 choice index, whether the id was recognized).
+    An unrecognized id is returned as it is, and the row says so."""
     match = _GATEWAY_ID.match(engine_id)
-    return match.group(1) if match else engine_id
+    if match is None:
+        return engine_id, None, False
+    child = match.group(2)
+    return match.group(1), None if child is None else int(child), True
 
 
-def _lines(rows: Iterable[Any]) -> bytes:
-    return b"".join(
-        json.dumps(row, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-        for row in rows
-    )
+def gateway_request_id(engine_id: str) -> str:
+    return parse_request_id(engine_id)[0]
+
+
+def _finite(value: float | None) -> float | None:
+    return value if value is not None and math.isfinite(value) else None
+
+
+def _encode(row: Any) -> bytes | None:
+    """One JSON line, or None if the row cannot be encoded (counted as dropped)."""
+    try:
+        return json.dumps(row, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(slots=True)
@@ -82,12 +102,15 @@ class _Open:
 @dataclass(slots=True)
 class _Req:
     gateway_id: str
+    child: int | None
+    parsed: bool
     enqueue_ns: int
     first_scheduled_ns: int | None = None
     first_token_ns: int | None = None
     local_tokens: int | None = None
     external_tokens: int | None = None
     prefill_q: int = 0
+    replay_tokens: int = 0
     steps: int = 0
 
 
@@ -136,16 +159,22 @@ class StepLog:
 
     # Engine thread -------------------------------------------------------
 
-    def put(self, row: Any) -> None:
-        if len(self._rows) >= MAX_QUEUED:
+    def put(self, row: Any, join: bool = False) -> None:
+        """Queue a row for the writer. One bound covers every kind of row."""
+        if len(self._rows) + len(self._joins) >= MAX_QUEUED:
             self.dropped += 1
         else:
-            self._rows.append(row)
+            (self._joins if join else self._rows).append(row)
 
     def on_enqueue(self, request: Request) -> None:
-        self._reqs[request.request_id] = _Req(
-            gateway_request_id(request.request_id), self.clock()
-        )
+        gateway_id, child, parsed = parse_request_id(request.request_id)
+        self._reqs[request.request_id] = _Req(gateway_id, child, parsed, self.clock())
+
+    def on_replay(self, request: Request, tokens: int) -> None:
+        """Hit tokens the scheduler recomputes by design (DSV41 prefix replay)."""
+        state = self._reqs.get(request.request_id)
+        if state is not None:
+            state.replay_tokens += tokens
 
     def on_admit(self, request: Request, local: int, external: int) -> None:
         """Tokens found in the GPU prefix cache and loaded from the host tier."""
@@ -207,6 +236,7 @@ class StepLog:
             it=self.iteration,
             start_ns=start_ns,
             sched_ns=now,
+            ready_ns=None,
             end_ns=None,
             n_prefill=n_prefill,
             sum_q=sum_q,
@@ -235,9 +265,13 @@ class StepLog:
         )
 
     def on_output(
-        self, scheduler_output: SchedulerOutput, output: ModelRunnerOutput
+        self,
+        scheduler_output: SchedulerOutput,
+        output: ModelRunnerOutput,
+        ready_ns: int,
     ) -> None:
-        """Call after the step's output was processed."""
+        """Call after the step's output was processed; `ready_ns` is the clock when the
+        output arrived, before the scheduler processed it."""
         end_ns = self.clock()
         step = self._open.pop(id(scheduler_output), None)
         for record in getattr(output, "iteration_records", ()):
@@ -247,7 +281,7 @@ class StepLog:
                     rank=self.rank,
                     epoch=self.epoch,
                     gpu_it=record.iteration_index,
-                    elapsed_ms=record.elapsed_ms,
+                    elapsed_ms=_finite(record.elapsed_ms),
                     is_dummy=record.is_dummy,
                     n_ctx_tokens=record.num_ctx_tokens,
                     n_gen_tokens=record.num_generation_tokens,
@@ -270,14 +304,16 @@ class StepLog:
             state = self._reqs.get(rid)
             if count and state is not None and state.first_token_ns is None:
                 state.first_token_ns = end_ns
+        step.row["ready_ns"] = ready_ns
         step.row["end_ns"] = end_ns
         step.row["emitted"] = emitted
         step.row["spec_accepted"] = accepted if step.spec else None
-        self._rows.append(step.row)
+        self.put(step.row)
         key = (self.rank, self.epoch, step.row["it"])
-        self._joins.append((key, step.reqs))
+        self.put((key, step.reqs), join=True)
 
-    def on_finish(self, request: Request) -> None:
+    def on_finish(self, request: Request, unfinished: bool = False) -> None:
+        """The request's row; at shutdown, running requests get one without a finish."""
         state = self._reqs.pop(request.request_id, None)
         if state is None:
             return
@@ -290,11 +326,13 @@ class StepLog:
                 rank=self.rank,
                 epoch=self.epoch,
                 request_id=state.gateway_id,
+                id_parsed=state.parsed,
+                child=state.child,
                 engine_request_id=request.request_id,
                 enqueue_ns=state.enqueue_ns,
                 first_scheduled_ns=state.first_scheduled_ns,
                 first_token_ns=state.first_token_ns,
-                finish_ns=self.clock(),
+                finish_ns=None if unfinished else self.clock(),
                 prompt_tokens=prompt,
                 output_tokens=request.num_output_tokens,
                 local_tokens=state.local_tokens,
@@ -305,6 +343,8 @@ class StepLog:
                     max(0, state.prefill_q - (prompt - cached)) if known else None
                 ),
                 prefill_q=state.prefill_q,
+                # Hit tokens replayed by design; recomputed_tokens includes them.
+                replay_tokens=state.replay_tokens,
                 steps=state.steps,
                 preemptions=request.num_preemptions,
                 status=request.status.name,
@@ -319,26 +359,35 @@ class StepLog:
             self.flush()
 
     def flush(self) -> None:
-        rows = [self._rows.popleft() for _ in range(len(self._rows))]
-        joins = [self._joins.popleft() for _ in range(len(self._joins))]
-        self._write(self._fd, _lines(rows))
-        self._write(
-            self._join_fd,
-            _lines(
-                dict(rank=key[0], epoch=key[1], it=key[2], reqs=reqs)
-                for key, reqs in joins
-            ),
-        )
+        """Write what is queued. Never raises: a row that cannot be encoded or
+        written is counted in `dropped`, and the rest of the batch goes out."""
+        try:
+            rows = [self._rows.popleft() for _ in range(len(self._rows))]
+            joins = [self._joins.popleft() for _ in range(len(self._joins))]
+            self._write(self._fd, rows)
+            self._write(
+                self._join_fd,
+                [
+                    dict(rank=key[0], epoch=key[1], it=key[2], reqs=reqs)
+                    for key, reqs in joins
+                ],
+            )
+        except Exception:
+            self.dropped += 1
 
-    @staticmethod
-    def _write(fd: int, data: bytes) -> None:
+    def _write(self, fd: int, rows: list[Any]) -> None:
+        lines = [_encode(row) for row in rows]
+        self.dropped += sum(line is None for line in lines)
+        data = b"".join(line for line in lines if line is not None)
         try:
             while data:
                 data = data[os.write(fd, data) :]
         except OSError:
-            pass  # a full disk must not fail steps
+            self.dropped += len(lines)  # a full disk must not fail steps
 
     def close(self) -> None:
+        if self._stop:
+            return
         self._stop = True
         self._wake.set()
         self._thread.join(timeout=5)
