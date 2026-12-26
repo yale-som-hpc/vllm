@@ -1023,9 +1023,13 @@ class Scheduler(SchedulerInterface):
 
         iteration_details = None
         if (
-            self.collect_stats
-            and self.observability_config.enable_logging_iteration_details
-        ) or self.vllm_config.profiler_config.profiler is not None:
+            (
+                self.collect_stats
+                and self.observability_config.enable_logging_iteration_details
+            )
+            or self.vllm_config.profiler_config.profiler is not None
+            or (self.step_log is not None and self.step_log.gpu_timing)
+        ):
             iteration_details = IterationDetails()
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
@@ -1523,6 +1527,9 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
 
         # Next, schedule the WAITING requests.
+        # Waiting requests skipped at the head of their queue this step, as
+        # [request, reason, queue name, first request started after it].
+        head_skips: list[list[Any]] = []
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
@@ -1534,8 +1541,19 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(from_queue: RequestQueue, reason: str | None) -> None:
+                """Move the head aside. `reason` is None when it starts an async
+                load, which is not a skip."""
                 request_to_skip = from_queue.pop_request()
+                if reason is not None and self.step_log is not None:
+                    queue_name = (
+                        "kv_holding"
+                        if from_queue is self.kv_holding_waiting
+                        else "async_kv"
+                        if from_queue is self.async_kv_waiting
+                        else "waiting"
+                    )
+                    head_skips.append([request_to_skip, reason, queue_name, None])
                 self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
@@ -1616,20 +1634,25 @@ class Scheduler(SchedulerInterface):
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
-                    skip_request(request_queue)
+                    skip_request(
+                        request_queue,
+                        "kv"
+                        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                        else "other",
+                    )
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
-                    skip_request(request_queue)
+                    skip_request(request_queue, "other")
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
                 if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
-                    skip_request(request_queue)
+                    skip_request(request_queue, "other")
                     continue
 
                 if (
@@ -1649,7 +1672,12 @@ class Scheduler(SchedulerInterface):
                         exit_reason = "bulk_blocked"
                         break
                     count_skip("long_budget")
-                    skip_request(request_queue)
+                    skip_request(
+                        request_queue,
+                        "priority"
+                        if self.long_prefill_by_priority
+                        else "prefill_budget",
+                    )
                     continue
 
                 if (
@@ -1679,7 +1707,7 @@ class Scheduler(SchedulerInterface):
                         exit_reason = "bulk_guard"
                         break
                     count_skip("bulk_guard")
-                    skip_request(request_queue)
+                    skip_request(request_queue, "bulk_cap")
                     continue
 
                 num_external_computed_tokens = 0
@@ -1738,7 +1766,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
-                            skip_request(request_queue)
+                            skip_request(request_queue, "kv")
                             continue
 
                         if self.prefix_replay_tokens and not (
@@ -1846,10 +1874,10 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens > 0
                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
                     ):
-                        skip_request(request_queue)
+                        skip_request(request_queue, "kv")
                         continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request_queue, "other")
                         continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
@@ -1880,7 +1908,7 @@ class Scheduler(SchedulerInterface):
                     effective_computed_tokens = num_computed_tokens
 
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request_queue, "other")
                         continue
 
                 encoder_inputs_to_schedule = None
@@ -1934,7 +1962,7 @@ class Scheduler(SchedulerInterface):
                         exit_reason = "bulk_guard"
                         break
                     count_skip("bulk_guard")
-                    skip_request(request_queue)
+                    skip_request(request_queue, "bulk_cap")
                     continue
 
                 if load_kv_async:
@@ -1972,7 +2000,12 @@ class Scheduler(SchedulerInterface):
                                 break
                             # Skipping, not breaking, lets later short requests in.
                             count_skip("long_budget")
-                            skip_request(request_queue)
+                            skip_request(
+                                request_queue,
+                                "priority"
+                                if self.long_prefill_by_priority
+                                else "prefill_budget",
+                            )
                             continue
                         request_token_budget = min(request_token_budget, usable)
                     is_bulk_capped = bulk_step_left is not None and self._is_bulk(
@@ -1999,7 +2032,7 @@ class Scheduler(SchedulerInterface):
                                 exit_reason = "bulk_guard"
                                 break
                             count_skip("bulk_guard")
-                            skip_request(request_queue)
+                            skip_request(request_queue, "bulk_cap")
                             continue
                         if usable < remaining:
                             # Clip only when the cap binds. A request that fits
@@ -2035,7 +2068,7 @@ class Scheduler(SchedulerInterface):
                                 exit_reason = "step_budget"
                                 break
                             count_skip("step_budget")
-                            skip_request(request_queue)
+                            skip_request(request_queue, "prefill_budget")
                             continue
                         if usable < remaining:
                             request_token_budget = min(request_token_budget, usable)
@@ -2076,7 +2109,7 @@ class Scheduler(SchedulerInterface):
                                     # The long-prefill cap made it unschedulable,
                                     # not the step: let later requests in.
                                     count_skip("long_budget")
-                                    skip_request(request_queue)
+                                    skip_request(request_queue, "prefill_budget")
                                     continue
                                 # Prefer to not schedule than schedule un-padded.
                                 break
@@ -2114,7 +2147,7 @@ class Scheduler(SchedulerInterface):
                                 # boundary; later requests may still fit.
                                 self._free_unscheduled_encoder_cache(request)
                                 count_skip("step_budget")
-                                skip_request(request_queue)
+                                skip_request(request_queue, "prefill_budget")
                                 continue
                             if self._skips_blocked_long(
                                 request, request.num_tokens - num_computed_tokens
@@ -2125,7 +2158,7 @@ class Scheduler(SchedulerInterface):
                                 self._free_unscheduled_encoder_cache(request)
                                 request.num_blocked_skips += 1
                                 count_skip("mamba_split_zero")
-                                skip_request(request_queue)
+                                skip_request(request_queue, "prefill_budget")
                                 continue
                             exit_reason = "mamba_split_zero"
                             break
@@ -2188,7 +2221,7 @@ class Scheduler(SchedulerInterface):
                         ):
                             self.encoder_cache_manager.free(request)
                         # Requeue it so it does not stall the requests behind it.
-                        skip_request(request_queue)
+                        skip_request(request_queue, "other")
                         continue
 
                 # During async KV load, no forward pass is run yet.
@@ -2262,7 +2295,7 @@ class Scheduler(SchedulerInterface):
                             break
                         request.num_blocked_skips += 1
                         count_skip("kv_alloc_fail")
-                        skip_request(request_queue)
+                        skip_request(request_queue, "kv")
                         continue
                     stopped_on_kv = True
                     exit_reason = "kv_alloc_fail"
@@ -2351,7 +2384,7 @@ class Scheduler(SchedulerInterface):
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     if self._is_bulk(request):
                         bulk_decodes += 1
-                    skip_request(request_queue)
+                    skip_request(request_queue, None)
                     continue
 
                 request = request_queue.pop_request()
@@ -2377,6 +2410,9 @@ class Scheduler(SchedulerInterface):
                 ):
                     raise RuntimeError(f"Invalid request status: {request.status}")
                 scheduled_new_reqs.append(request)
+                for head_skip in head_skips:
+                    if head_skip[3] is None:
+                        head_skip[3] = request
 
                 if self.lora_config and request.lora_request:
                     scheduled_loras.add(request.lora_request.lora_int_id)
@@ -2621,6 +2657,9 @@ class Scheduler(SchedulerInterface):
                     if step_pool is None or not step_pool.overrun_reasons
                     else ",".join(sorted(step_pool.overrun_reasons))
                 ),
+                bypasses=[
+                    (r, why, q, ahead) for r, why, q, ahead in head_skips if ahead
+                ],
             )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -3796,7 +3835,14 @@ class Scheduler(SchedulerInterface):
                 # We must return the stats even if there are no request
                 # outputs this step.
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
-            stats.iteration_records = model_runner_output.iteration_records
+            # With SOM_GPU_STEP_TIMING alone the records are for the step log, not
+            # the frontend.
+            if (
+                self.observability_config.enable_logging_iteration_details
+                or self.step_log is None
+                or not self.step_log.gpu_timing
+            ):
+                stats.iteration_records = model_runner_output.iteration_records
             eco.scheduler_stats = stats
 
         return engine_core_outputs

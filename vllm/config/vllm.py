@@ -683,6 +683,11 @@ class VllmConfig:
             self.observability_config.enable_logging_iteration_details
             and parallel_config._api_process_count == 1
         )
+        # SOM_GPU_STEP_TIMING=1 times without the frontend's iteration logging:
+        # the step log (SOM_STEP_LOG) reads the records.
+        from vllm.v1.metrics.step_log import gpu_step_timing_enabled
+
+        frontend_logs = frontend_logs or gpu_step_timing_enabled()
         # The worker ends a timed iteration in sample_tokens.
         worker_returns_records = (
             self.model_config is not None

@@ -211,6 +211,22 @@ class SchedulerIterationDetails:
     is_dummy: bool = False
     # Only with --enable-logging-iteration-details; None for dummy iterations.
     scheduled_workload: ScheduledWorkload | None = None
+    # With SOM_GPU_STEP_TIMING=1 (worker/iteration_timing.py): the scheduler's
+    # (rank, epoch, it) for this iteration, what the worker submitted for it, and
+    # the timer's cumulative counts when the record was read.
+    step_key: tuple[int, int, int] | None = None
+    submit_ns: int | None = None
+    padded_tokens: int | None = None
+    padded_reqs: int | None = None
+    num_reqs: int | None = None
+    cg_mode: str | None = None
+    cg_bucket: int | None = None
+    spec_k: int | None = None
+    skip_drafts: bool | None = None
+    timer_pending: int = 0
+    timer_dropped: int = 0
+    timer_untimed: int = 0
+    timer_dummy: int = 0
 
 
 KV_FETCH_WAITING_TO_START = "waiting_to_start"

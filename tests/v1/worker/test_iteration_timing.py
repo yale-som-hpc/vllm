@@ -17,6 +17,7 @@ from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.iteration_timing import (
     IterationTimer,
+    StepSubmit,
     finish_iteration_timing,
     make_iteration_timer,
     start_iteration_timing,
@@ -306,3 +307,106 @@ def test_logger_logs_every_iteration_record(gpu, monkeypatch):
         (0, 0, 0, 0, 3),
         (1, 0, 0, 0, 5),
     ]
+
+
+def _submit(n: int) -> StepSubmit:
+    return StepSubmit(
+        submit_ns=1000 + n,
+        padded_tokens=64 * n,
+        padded_reqs=n,
+        num_reqs=n,
+        cg_mode="FULL",
+        cg_bucket=64 * n,
+        spec_k=3,
+        skip_drafts=False,
+    )
+
+
+class KeyedWorker(FakeWorker):
+    """A worker whose model runner reports what it submitted for each step."""
+
+    def __init__(self):
+        super().__init__()
+        self.model_runner = SimpleNamespace(som_step_submit=None)
+
+    @start_iteration_timing
+    def execute_model(self, scheduler_output):
+        self.model_runner.som_step_submit = _submit(getattr(scheduler_output, "n", 1))
+        return None
+
+
+def _keyed_step(worker, n: int):
+    details = IterationDetails(num_decode_tokens=n, step_key=(1, 99, n))
+    worker.execute_model(SimpleNamespace(iteration_details=details, n=n))
+    output = worker.sample_tokens()
+    return output and output.get_output().iteration_records
+
+
+def test_keyed_records_keep_their_own_step_when_drained_late(gpu):
+    worker = KeyedWorker()
+    for n in (1, 2, 3):
+        assert _keyed_step(worker, n) == []
+    gpu.run(ms=2.0)
+    # Step 4's output carries the records of steps 1-3; step 4's own is pending.
+    records = _keyed_step(worker, 4)
+    assert [r.step_key for r in records] == [(1, 99, 1), (1, 99, 2), (1, 99, 3)]
+    assert [r.iteration_index for r in records] == [0, 1, 2]
+    assert [(r.padded_tokens, r.padded_reqs) for r in records] == [
+        (64, 1),
+        (128, 2),
+        (192, 3),
+    ]
+    assert records[0].submit_ns == 1001 and records[0].cg_mode == "FULL"
+    assert records[0].spec_k == 3 and records[0].timer_pending == 1
+
+
+def test_timer_counts_dummy_untimed_dropped_and_pending(gpu):
+    worker = KeyedWorker()
+    worker.step(timed=False)  # no scheduling snapshot: untimed
+    worker.execute_model(
+        SimpleNamespace(iteration_details=IterationDetails(), n=1)
+    )  # never finished: dropped by the next start
+    _keyed_step(worker, 2)
+    worker.execute_dummy_batch()
+    gpu.run()
+    (record, dummy) = worker.iteration_timer.take_ready()
+    assert record.step_key == (1, 99, 2) and dummy.is_dummy
+    assert dummy.step_key is None
+    timer = worker.iteration_timer
+    assert (timer.untimed, timer.dropped, timer.dummy) == (1, 1, 1)
+    assert (dummy.timer_untimed, dummy.timer_dropped, dummy.timer_dummy) == (1, 1, 1)
+    _keyed_step(worker, 3)  # recorded but its end is not complete
+    assert len(timer._pending) == 1 and timer.take_ready() == []
+
+
+def test_unkeyed_run_has_no_key_or_shapes(gpu):
+    worker = FakeWorker()
+    worker.step()
+    (record,) = worker.completed()
+    assert record.step_key is None and record.padded_tokens is None
+
+
+def test_gpu_step_timing_env_times_without_the_frontend_flag(monkeypatch):
+    monkeypatch.setattr(
+        vllm_config_module,
+        "envs",
+        SimpleNamespace(VLLM_ENABLE_V1_MULTIPROCESSING=True),
+    )
+    config = SimpleNamespace(
+        observability_config=SimpleNamespace(enable_logging_iteration_details=False),
+        device_config=SimpleNamespace(device_type="cuda"),
+        model_config=SimpleNamespace(runner_type="generate"),
+        is_mm_encoder_only=False,
+        parallel_config=SimpleNamespace(
+            distributed_executor_backend="uni", _api_process_count=1
+        ),
+    )
+    monkeypatch.delenv("SOM_STEP_LOG", raising=False)
+    monkeypatch.delenv("SOM_GPU_STEP_TIMING", raising=False)
+    assert VllmConfig.gpu_iteration_timing.fget(config) is False  # type: ignore[attr-defined]
+    monkeypatch.setenv("SOM_GPU_STEP_TIMING", "1")  # without the step log
+    assert VllmConfig.gpu_iteration_timing.fget(config) is False  # type: ignore[attr-defined]
+    monkeypatch.setenv("SOM_STEP_LOG", "/tmp/unused")
+    assert VllmConfig.gpu_iteration_timing.fget(config) is True  # type: ignore[attr-defined]
+    config.device_config.device_type = "cpu"
+    assert VllmConfig.gpu_iteration_timing.fget(config) is False  # type: ignore[attr-defined]

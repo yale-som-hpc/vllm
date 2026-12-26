@@ -49,6 +49,12 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 ENV = "SOM_STEP_LOG"
+# SOM_GPU_STEP_TIMING=1: gpu rows carry the step key, submit time, padded shapes,
+# CUDA graph choice and speculation setting (worker side: worker/iteration_timing.py).
+GPU_ENV = "SOM_GPU_STEP_TIMING"
+# SOM_BYPASS_DETAIL=1: one `bypass` row per request that a later request overtook.
+BYPASS_ENV = "SOM_BYPASS_DETAIL"
+BYPASS_REASONS = ("bulk_cap", "prefill_budget", "kv", "priority", "other")
 FLUSH_S = 0.5
 MAX_QUEUED = (
     200_000  # rows held while the disk is slow; beyond it rows are dropped and counted
@@ -62,6 +68,11 @@ _GATEWAY_ID = re.compile(
     r"^(?:chatcmpl-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
     r"(?:_(\d+))?(?:-[0-9a-f]{8})?$"
 )
+
+
+def gpu_step_timing_enabled() -> bool:
+    """Keyed GPU step timing is on: the step log is on and SOM_GPU_STEP_TIMING=1."""
+    return bool(os.environ.get(ENV)) and os.environ.get(GPU_ENV) == "1"
 
 
 def parse_request_id(engine_id: str) -> tuple[str, int | None, bool]:
@@ -121,6 +132,11 @@ class StepLog:
     def __post_init__(self) -> None:
         self.pid = os.getpid()
         self.iteration = 0
+        self.gpu_timing = gpu_step_timing_enabled()
+        self.bypass_detail = os.environ.get(BYPASS_ENV) == "1"
+        self._gpu_its: set[int] = set()  # step keys that got a keyed gpu row
+        self._gpu_rows = self._gpu_dummy = self._gpu_unkeyed = 0
+        self._gpu_counters: dict[str, int] = {}  # the timer's latest cumulative counts
         self.preemptions = 0  # since the last scheduled step
         self._rows: deque[Any] = deque()
         self._joins: deque[Any] = deque()
@@ -140,6 +156,8 @@ class StepLog:
                 wall_ns=time.time_ns(),
                 mono_ns=self.clock(),
                 clock="monotonic_ns",
+                gpu_step_timing=self.gpu_timing,
+                bypass_detail=self.bypass_detail,
                 fork_commit=os.environ.get("SOM_FORK_COMMIT"),
             )
         )
@@ -197,8 +215,13 @@ class StepLog:
         prefill_deferred_tokens: int = 0,
         prefill_overrun: int = 0,
         prefill_overrun_reason: str | None = None,
+        bypasses: Iterable[tuple[Request, str, str, Request]] = (),
     ) -> None:
-        """Call after the output is built and before computed tokens advance."""
+        """Call after the output is built and before computed tokens advance.
+
+        `bypasses` are (skipped request, reason, queue name, first request started
+        after it) for each waiting request skipped at the head of its queue in a
+        step that started a later one."""
         tokens = scheduler_output.num_scheduled_tokens
         if not tokens:
             return
@@ -231,6 +254,26 @@ class StepLog:
                     sum_decode_q += q
                     spec_positions += len(spec.get(rid, ()))
                     reqs.append([rid, "decode", q, h, None])
+        bypass_counts = dict.fromkeys(BYPASS_REASONS, 0)
+        for skipped, reason, queue, ahead in bypasses:
+            reason = reason if reason in bypass_counts else "other"
+            bypass_counts[reason] += 1
+            if self.bypass_detail:
+                self.put(
+                    dict(
+                        type="bypass",
+                        rank=self.rank,
+                        epoch=self.epoch,
+                        it=self.iteration,
+                        request_id=parse_request_id(skipped.request_id)[0],
+                        ahead_request_id=parse_request_id(ahead.request_id)[0],
+                        queue=queue,
+                        reason=reason,
+                    )
+                )
+        details = scheduler_output.iteration_details
+        if self.gpu_timing and details is not None:
+            details.step_key = (self.rank, self.epoch, self.iteration)
         row = dict(
             type="step",
             rank=self.rank,
@@ -266,6 +309,8 @@ class StepLog:
             host_load_blocks=None,
             host_load_bytes=None,
         )
+        for reason, count in bypass_counts.items():
+            row[f"bypass_{reason}"] = count
         self.iteration += 1
         self.preemptions = 0
         if len(self._open) >= MAX_OPEN_STEPS:
@@ -273,6 +318,59 @@ class StepLog:
         self._open[id(scheduler_output)] = _Open(
             row, reqs, {rid: len(ids) for rid, ids in spec.items()}
         )
+
+    def on_gpu_records(
+        self, records: Iterable[Any], seen_ns: int | None = None
+    ) -> None:
+        """One gpu row per finished timing. The row says which step it times by
+        key; the output that carried it is not that step's, since the timer drains
+        earlier completed timings with a later output."""
+        seen_ns = self.clock() if seen_ns is None else seen_ns
+        for record in records:
+            row = dict(
+                type="gpu",
+                rank=self.rank,
+                epoch=self.epoch,
+                gpu_it=record.iteration_index,
+                elapsed_ms=_finite(record.elapsed_ms),
+                is_dummy=record.is_dummy,
+                n_ctx_tokens=record.num_ctx_tokens,
+                n_gen_tokens=record.num_generation_tokens,
+                seen_ns=seen_ns,
+            )
+            if self.gpu_timing:
+                key = record.step_key
+                self._gpu_rows += 1
+                if record.is_dummy:
+                    self._gpu_dummy += 1
+                elif key is None:
+                    self._gpu_unkeyed += 1
+                else:
+                    self._gpu_its.add(key[2])
+                row.update(
+                    rank=self.rank if key is None else key[0],
+                    epoch=self.epoch if key is None else key[1],
+                    it=None if key is None else key[2],
+                    submit_ns=record.submit_ns,
+                    padded_tokens=record.padded_tokens,
+                    padded_reqs=record.padded_reqs,
+                    num_reqs=record.num_reqs,
+                    cg_mode=record.cg_mode,
+                    cg_bucket=record.cg_bucket,
+                    spec_k=record.spec_k,
+                    skip_drafts=record.skip_drafts,
+                    timer_pending=record.timer_pending,
+                    timer_dropped=record.timer_dropped,
+                    timer_untimed=record.timer_untimed,
+                    timer_dummy=record.timer_dummy,
+                )
+                self._gpu_counters = dict(
+                    pending=record.timer_pending,
+                    dropped=record.timer_dropped,
+                    untimed=record.timer_untimed,
+                    dummy=record.timer_dummy,
+                )
+            self.put(row)
 
     def on_output(
         self,
@@ -284,20 +382,7 @@ class StepLog:
         output arrived, before the scheduler processed it."""
         end_ns = self.clock()
         step = self._open.pop(id(scheduler_output), None)
-        for record in getattr(output, "iteration_records", ()):
-            self.put(
-                dict(
-                    type="gpu",
-                    rank=self.rank,
-                    epoch=self.epoch,
-                    gpu_it=record.iteration_index,
-                    elapsed_ms=_finite(record.elapsed_ms),
-                    is_dummy=record.is_dummy,
-                    n_ctx_tokens=record.num_ctx_tokens,
-                    n_gen_tokens=record.num_generation_tokens,
-                    seen_ns=end_ns,
-                )
-            )
+        self.on_gpu_records(getattr(output, "iteration_records", ()), end_ns)
         if step is None:
             return
         sampled = output.sampled_token_ids
@@ -399,6 +484,23 @@ class StepLog:
         if self._stop:
             return
         self._stop = True
+        if self.gpu_timing:
+            # Steps with no keyed gpu row are timings still pending in the worker,
+            # dropped, or untimed; the timer's own counts say which.
+            self.put(
+                dict(
+                    type="gpu_summary",
+                    rank=self.rank,
+                    epoch=self.epoch,
+                    steps=self.iteration,
+                    steps_with_gpu_row=len(self._gpu_its),
+                    steps_without_gpu_row=self.iteration - len(self._gpu_its),
+                    gpu_rows=self._gpu_rows,
+                    gpu_dummy_rows=self._gpu_dummy,
+                    gpu_unkeyed_rows=self._gpu_unkeyed,
+                    timer=self._gpu_counters,
+                )
+            )
         self._wake.set()
         self._thread.join(timeout=5)
         self.flush()

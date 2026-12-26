@@ -96,6 +96,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.metrics.step_log import gpu_step_timing_enabled
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -213,6 +214,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     maybe_build_ubatch_runner,
 )
+from vllm.v1.worker.iteration_timing import StepSubmit
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
@@ -369,6 +371,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner: PoolingRunner | None = None
 
         self.step_timing = StepTimingCollector()
+        # SOM_GPU_STEP_TIMING=1: note each step's submit time, padded shape,
+        # CUDA graph choice and speculation setting for the iteration timer.
+        self.som_step_submit_enabled = gpu_step_timing_enabled()
+        self.som_step_submit: StepSubmit | None = None
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -2293,6 +2299,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        if self.som_step_submit_enabled:
+            drafts_skipped = (
+                dp_sync_state.skip_drafts
+                if dp_sync_state is not None
+                else scheduler_output.skip_drafts
+            )
+            self.som_step_submit = StepSubmit(
+                submit_ns=time.monotonic_ns(),
+                padded_tokens=input_batch.num_tokens_after_padding,
+                padded_reqs=batch_desc.num_reqs or num_reqs,
+                num_reqs=num_reqs,
+                cg_mode=batch_desc.cg_mode.name,
+                cg_bucket=batch_desc.num_tokens,
+                spec_k=(
+                    0
+                    if drafts_skipped
+                    else scheduler_output.num_spec_tokens_to_schedule
+                ),
+                skip_drafts=bool(drafts_skipped),
+            )
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:

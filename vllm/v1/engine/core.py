@@ -1967,6 +1967,13 @@ class EngineCoreProc(EngineCore):
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()
+        step_log = getattr(self.scheduler, "step_log", None)
+        if records and step_log is not None and step_log.gpu_timing:
+            step_log.on_gpu_records(records)
+            # Without the frontend's iteration logging only the step log wants them.
+            observability = self.vllm_config.observability_config
+            if not observability.enable_logging_iteration_details:
+                return
         # No request output carries the iteration records a dummy batch returns.
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records
