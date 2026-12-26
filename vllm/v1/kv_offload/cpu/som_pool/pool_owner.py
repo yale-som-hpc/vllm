@@ -33,8 +33,10 @@ op's value, or {"err": text}. The owner is not restartable: its index is its onl
 so a second `serve` on the same directory refuses and a client never reconnects.
 """
 
+import bisect
 import ctypes
 import json
+import math
 import mmap
 import os
 import platform
@@ -77,7 +79,7 @@ PIN_CAP_MIN_SLOTS = 64
 HOLDER_SHARE = (
     0.5  # of a tenant's share of the lease cap that the gateway's holds may use
 )
-HOLDER_OPS = ("lease_many", "unlease", "set_no_floor")
+HOLDER_OPS = ("lease_many", "unlease", "set_no_floor", "set_policy")
 NO_WRITE = -2  # below every end token, -1 (unknown) included
 PIN_REFUSED = (
     -2
@@ -85,6 +87,8 @@ PIN_REFUSED = (
 CHAIN_WINDOW = (
     8  # prefix chains considered at once when choosing a victim inside a tenant
 )
+EVICT_VALUE_CHAINS = 256  # chains scored per victim choice with evict_value
+EVICT_VALUE_CHUNKS = 2048  # chunks scored at most
 CHAIN_SCAN = 512  # chains (or lone chunks) looked at while finding those
 EVICT_AGE_ALPHA = 0.1  # weight of the newest eviction in host_evict_age_s
 LINK_BUFFER_BYTES = 64 << 20  # an observer's unsent replies; past this it is dropped
@@ -224,6 +228,55 @@ def order_chunks(chunks: Iterable[Chunk]) -> list[Chunk]:
     return [k[3] for k in keyed]
 
 
+def order_by_value(
+    chunks: Iterable[Chunk],
+    idle_age: Callable[[Chunk], float],
+    p_return: Callable[[float], float | None],
+    chunk_tokens: float,
+) -> list[Chunk]:
+    """The evict_value order for one tenant's chunks: lowest expected value per slot first.
+
+        value(chain) = p_return(idle_age(chain)) x saved_tokens(chain) / slots(chain)
+
+    * idle_age(chain): seconds since the most recently used chunk of the chain (the head of a
+      chain that is still being extended keeps its tail alive).
+    * p_return(age): the tenant's observed chance that a chain idle that long is asked for
+      again (ReuseHistory); None when there is no data at all.
+    * saved_tokens(chain): chunk_tokens per chunk (what a hit on it skips recomputing), so the
+      value per slot differs between chains by the pieces a chunk occupies and by p_return.
+      Depth enters through the order inside a chain, not the score: tail first, always, since
+      a chunk whose parent is gone is useless (the same dependency rule as order_chunks).
+
+    Chains are never interleaved. Chunks already on disk still go first. Ties (and chains of
+    equal value) keep order_chunks' oldest-first order, and with no p_return data at all the
+    result is order_chunks' exactly.
+    """
+    chunks = list(chunks)
+    rank: dict[int, int] = {}
+    chain_of = []
+    for i, chunk in enumerate(chunks):
+        chain_of.append(rank.setdefault(chunk.chain or -1 - i, len(rank)))
+    age: dict[int, float] = {}
+    saved: dict[int, float] = {}
+    held: dict[int, int] = {}
+    for chain, chunk in zip(chain_of, chunks):
+        age[chain] = min(age.get(chain, math.inf), idle_age(chunk))
+        saved[chain] = saved.get(chain, 0.0) + (chunk_tokens or 1.0)
+        held[chain] = held.get(chain, 0) + chunk.slots
+    value: dict[int, float] = {}
+    for chain in rank.values():
+        p = p_return(age[chain])
+        if p is None:
+            return order_chunks(chunks)
+        value[chain] = p * saved[chain] / max(1, held[chain])
+    keyed = [
+        (not chunk.on_disk, value[chain], chain, -chunk.pos, chunk)
+        for chain, chunk in zip(chain_of, chunks)
+    ]
+    keyed.sort(key=lambda k: k[:4])
+    return [k[4] for k in keyed]
+
+
 def select_victims(
     need: int,
     used: Mapping[int, int],
@@ -235,8 +288,10 @@ def select_victims(
     chunks_of: Callable[[int, bool, set[int]], Iterable[Chunk]],
     partial: bool = False,
     no_floor: Collection[int] = (),
+    order: Callable[[Iterable[Chunk]], list[Chunk]] = order_chunks,
 ) -> list[tuple[str, Chunk]] | None:
     """Chunks to evict, with the rule that chose each, until at least `need` slots are freed.
+    `order` ranks the chosen tenant's chunks (order_chunks, or the evict_value order).
 
     chunks_of(tenant, batch_only, taken) yields that tenant's evictable chunks, oldest
     first, leaving out what must stay (pinned, protected) and the slots already taken; it may
@@ -261,7 +316,7 @@ def select_victims(
         while plan and not taken.isdisjoint(plan[0].members):
             plan.popleft()
         if not plan:
-            plan.extend(order_chunks(chunks_of(pick.tenant, pick.batch_only, taken)))
+            plan.extend(order(chunks_of(pick.tenant, pick.batch_only, taken)))
         if not plan:
             exhausted.add(plan_key)
             continue
@@ -273,6 +328,388 @@ def select_victims(
         if chunk.cls == BATCH:
             batch_used[chunk.tenant] = batch_used.get(chunk.tenant, 0) - chunk.slots
     return chosen if freed >= need or partial else None
+
+
+METER_BINS_S = tuple(
+    float(w) for w in os.environ.get("SOM_POOL_METER_BINS_S", "1,10").split(",") if w
+)
+
+
+class _Bins:
+    """Fixed-width time bins that decide which excess area is contested: a bin with at least one
+    cross-tenant displacement makes the excess area accrued inside it contested. Only bins with
+    an event can matter, so an idle stretch is skipped, not walked."""
+
+    def __init__(self, width: float, start: float):
+        self.width = width
+        self.index = math.floor(start / width)
+        self.contested: Counter[int] = Counter()
+        self.bins: Counter[str] = Counter()  # closed bins by kind
+        self._fresh()
+
+    def _fresh(self) -> None:
+        self.pending: Counter[int] = Counter()
+        self.events: Counter[str] = Counter()
+
+    def event(self, kind: str, n: int = 1) -> None:
+        self.events[kind] += n
+
+    def feed(self, a: float, b: float, excess: dict[int, int]) -> None:
+        """Excess slots per tenant held constant over [a, b]; the clock is now b."""
+        while True:
+            end = (self.index + 1) * self.width
+            if b < end:
+                self._add(a, b, excess)
+                return
+            self._add(a, end, excess)
+            self._close()
+            self.index += 1
+            a = end
+            if b >= end + self.width:  # whole bins without an event: nothing to decide
+                self.index = math.floor(b / self.width)
+                a = self.index * self.width
+
+    def _add(self, a: float, b: float, excess: dict[int, int]) -> None:
+        if b > a:
+            for tenant, slots in excess.items():
+                self.pending[tenant] += slots * (b - a)
+
+    def _close(self) -> None:
+        ev = self.events
+        if ev:
+            displaced = ev["displaced"] > 0
+            self.bins["with_events"] += 1
+            self.bins["displaced"] += displaced
+            self.bins["blocked"] += ev["blocked"] > 0
+            self.bins["blocked_no_displacement"] += ev["blocked"] > 0 and not displaced
+            self.bins["stored"] += ev["stored"] > 0
+            self.bins["batch_cap"] += ev["batch_cap"] > 0
+            if displaced:
+                self.contested.update(self.pending)
+        self._fresh()
+
+
+class PoolMeter:
+    """Owner-side monotonic integration of physical host slot-seconds per tenant (what the
+    gateway cannot see from the change stream). Numbers only: tenant numbers, never content.
+
+    area: slot-seconds of READY + WRITING slots ("allocated": writes included), by tenant, the
+    unattributed tenant 0 apart. Quarantined and dead slots are in no tenant's area; their own
+    counts and slot-seconds are kept. excess: the same area above F = share_floor(C, N_active),
+    the pool's own floor, for active tenants only (an expired tenant's slots are idle area).
+    contested: excess area inside bins that saw a cross-tenant displacement. Every change of
+    occupancy, of the active set (including its expiry) and of the floor is integrated before it
+    takes effect, so the totals are exact for a clock that does not jump back.
+    """
+
+    def __init__(self, index: "PoolIndex", widths: Iterable[float] = METER_BINS_S):
+        self.index = index
+        self.t = index.clock()
+        self.area: Counter[int] = Counter()
+        self.excess: Counter[int] = Counter()
+        self.held_area = 0.0  # integral of READY + WRITING from the index's own counts
+        self.quarantined_s = self.dead_s = 0.0
+        self.bins = [_Bins(w, self.t) for w in widths]
+        self.events: Counter[str] = Counter()
+        self.supplied: Counter[int] = (
+            Counter()
+        )  # cross-tenant victims taken from a tenant
+        self.supplied_over_share: Counter[int] = Counter()
+
+    def advance(self) -> None:
+        """Integrate to now. Call before anything that changes occupancy or last_seen."""
+        index = self.index
+        t0, t1 = self.t, index.clock()
+        if t1 <= t0:
+            return
+        self.t = t1
+        used = index.used
+        self.held_area += (len(index.lru) + index.nwriting) * (t1 - t0)
+        self.quarantined_s += index.n_quarantined * (t1 - t0)
+        self.dead_s += index.n_dead * (t1 - t0)
+        expiries = sorted(
+            {
+                seen + ACTIVE_WINDOW_S
+                for seen in index.last_seen.values()
+                if t0 < seen + ACTIVE_WINDOW_S < t1
+            }
+        )
+        a = t0
+        for b in (*expiries, t1):
+            # Active throughout (a, b): last seen within the window of the segment's end.
+            active = {
+                t for t, seen in index.last_seen.items() if seen + ACTIVE_WINDOW_S >= b
+            }
+            floor = share_floor(index.slots, len(active))
+            over = {
+                t: n - floor
+                for t, n in used.items()
+                if t != UNATTRIBUTED and t in active and n > floor
+            }
+            for tenant, n in used.items():
+                self.area[tenant] += n * (b - a)
+            for tenant, n in over.items():
+                self.excess[tenant] += n * (b - a)
+            for bins in self.bins:
+                bins.feed(a, b, over)
+            a = b
+
+    def event(self, kind: str, n: int = 1) -> None:
+        self.advance()
+        self.events[kind] += n
+        for bins in self.bins:
+            bins.event(kind, n)
+
+    def displaced(self, victim: int, reason: str) -> None:
+        self.event("displaced")
+        self.supplied[victim] += 1
+        if reason == "over_share":
+            self.supplied_over_share[victim] += 1
+
+    def export(self) -> dict:
+        self.advance()
+        index = self.index
+        active = index._active()
+        tenants = sorted(
+            set(self.area) | set(self.excess) | set(self.supplied) | set(index.used)
+        )
+        main = self.bins[0]
+        return dict(
+            t=self.t,
+            width=index.width,
+            capacity=index.slots,
+            floor=share_floor(index.slots, len(active)),
+            tenants_active=len(active),
+            held_slot_seconds=self.held_area,
+            quarantined_slots=index.n_quarantined,
+            dead_slots=index.n_dead,
+            quarantined_slot_seconds=self.quarantined_s,
+            dead_slot_seconds=self.dead_s,
+            events=dict(self.events),
+            bins={
+                str(b.width): dict(
+                    b.bins, contested_slot_seconds=sum(b.contested.values())
+                )
+                for b in self.bins
+            },
+            tenants=[
+                [
+                    t,
+                    self.area[t],
+                    self.excess[t],
+                    main.contested[t],
+                    self.supplied[t],
+                    self.supplied_over_share[t],
+                    index.used[t],
+                ]
+                for t in tenants
+            ],
+            contested_by_width={
+                str(b.width): [[t, v] for t, v in sorted(b.contested.items())]
+                for b in self.bins[1:]
+            },
+        )
+
+
+REUSE_EDGES_S = (5.0, 15.0, 45.0, 120.0, 360.0, 1200.0, 3600.0)  # idle-age buckets
+REUSE_REMEMBER = int(os.environ.get("SOM_POOL_REUSE_REMEMBER", "200000"))  # evictions
+REUSE_WINDOW_S = float(os.environ.get("SOM_POOL_REUSE_WINDOW_S", "3600"))
+REUSE_MIN_AGE_S = (
+    1.0  # a touch sooner after the last is the same request again, not a return
+)
+REUSE_MIN_TRIALS = 20  # global trials needed before p_return is anything but None
+REUSE_PRIOR = 4.0  # trials a tenant's own curve is worth of the global one, as a prior
+REUSE_DRAIN_MAX = (
+    2048  # expired or over-capacity records dropped per call, so no RPC stalls
+)
+REUSE_MIN_SUPPORT = (
+    20  # independent chain observations a bucket needs before it can rank
+)
+REUSE_OPS = ("probe", "lease", "store")  # the op that saw an evicted key again
+REUSE_HALVE_AT = 2000  # a bucket's counts are halved past this, so old behavior fades
+
+
+class ReuseHistory:
+    """What eviction cost, and how often idle chunks come back. Numbers only.
+
+    Evicted-key-seen-again (the PARK retention metric): every evicted slot's key is remembered
+    (the last REUSE_REMEMBER evictions, for REUSE_WINDOW_S). The first later miss on that key is
+    counted for the tenant that owned it, by the op that saw it: probe (lookup, lookup_many,
+    prefetch: none of them is demand), lease, or store; cross-tenant when the tenant that caused
+    the eviction was another one. Once counted (or stored again) the entry is dropped, so a slot
+    is counted at most once per eviction. Tokens are chunk_tokens spread over the groups of a
+    chunk. This is not proven lost work: the request may never run or may hit another copy. A
+    key that is not asked for within the window was not lost.
+
+    p_return: per tenant and idle-age bucket, [returns, trials] with a return being a hit on a
+    chunk idle that long, or a lost-reuse miss of a chunk evicted at that idle age, and a trial
+    also being an eviction whose key went unasked for a window. Resident chunks that were never
+    asked for are not trials (they are censored), so the curve is biased up; it ranks idle ages
+    against each other, which is all evict_value needs.
+    """
+
+    def __init__(self, clock: Callable[[], float], tokens_per_slot: float = 0.0):
+        self.clock = clock
+        self.tokens_per_slot = tokens_per_slot
+        # key -> (victim tenant, evictor tenant, evicted at, idle age bucket, chain)
+        self.evicted: OrderedDict[bytes, tuple[int, int, float, int, object]] = (
+            OrderedDict()
+        )
+        self.slots: Counter[tuple[int, str]] = Counter()  # (tenant, counter) -> n
+        self.tokens: Counter[tuple[int, str]] = Counter()  # (tenant, op) -> tokens
+        self.curve: dict[int, list[list[int]]] = {}  # tenant (-1: everyone) -> buckets
+        self.capacity_drops = (
+            0  # records discarded by the cap before their window ended
+        )
+        self.expired_negatives = (
+            0  # records that outlived the window unasked: trials, no return
+        )
+        # Independent observations per idle-age bucket: one per chain per second, since one
+        # request touching a long chain is many slot hits but one return.
+        self.support = [0] * (len(REUSE_EDGES_S) + 1)
+        self._support_seen: set[tuple[object, int]] = set()
+        self._support_second = -1
+        self.epoch = 0  # bumped by reset(): what was learned or pending before is gone
+
+    def reset(self) -> None:
+        """A cache reset between arms: forget pending evicted keys and the learned p_return
+        curve, so an eviction of the previous arm is never billed to the next one. The
+        cumulative counters stay (they are monotonic); epoch tells a reader a reset happened."""
+        self.evicted.clear()
+        self.curve.clear()
+        self.support = [0] * len(self.support)
+        self._support_seen.clear()
+        self.epoch += 1
+
+    @staticmethod
+    def bucket(age: float) -> int:
+        return bisect.bisect_right(REUSE_EDGES_S, age)
+
+    def _row(self, tenant: int) -> list[list[int]]:
+        row = self.curve.get(tenant)
+        if row is None:
+            row = self.curve[tenant] = [[0, 0] for _ in range(len(REUSE_EDGES_S) + 1)]
+        return row
+
+    def _count(
+        self, tenant: int, bucket: int, returned: bool, chain: object = None
+    ) -> None:
+        second = int(self.clock())
+        if second != self._support_second:
+            self._support_seen.clear()
+            self._support_second = second
+        if chain is None or (chain, bucket) not in self._support_seen:
+            self.support[bucket] += 1
+            self._support_seen.add((chain, bucket))
+        for who in (tenant, -1):
+            cell = self._row(who)[bucket]
+            cell[0] += returned
+            cell[1] += 1
+            if cell[1] > REUSE_HALVE_AT:
+                cell[0] //= 2
+                cell[1] //= 2
+
+    def hit(self, tenant: int, idle: float, chain: object = None) -> None:
+        if idle >= REUSE_MIN_AGE_S:
+            self._count(tenant, self.bucket(idle), True, chain)
+
+    def evict(
+        self,
+        key: bytes,
+        tenant: int,
+        evictor: int,
+        idle: float,
+        chain: object = None,
+    ) -> None:
+        now = self.clock()
+        self.slots[tenant, "evicted"] += 1
+        if evictor != tenant:
+            self.slots[tenant, "evicted_cross"] += 1
+        self.evicted.pop(key, None)
+        self.evicted[key] = (tenant, evictor, now, self.bucket(idle), chain)
+        self.drain()
+
+    def drain(self) -> None:
+        """Drop expired records (each a trial that did not return) and those past the cap,
+        oldest first, at most REUSE_DRAIN_MAX per call; the rest wait for the next call."""
+        now = self.clock()
+        for _ in range(REUSE_DRAIN_MAX):
+            if not self.evicted:
+                return
+            oldest = next(iter(self.evicted))
+            owner, _, at, bucket, chain = self.evicted[oldest]
+            expired = now - at > REUSE_WINDOW_S
+            if len(self.evicted) <= REUSE_REMEMBER and not expired:
+                return
+            del self.evicted[oldest]
+            if expired:
+                self.expired_negatives += 1
+                self._count(owner, bucket, False, chain)
+            else:  # the cap dropped it before its window ended: neither return nor trial
+                self.capacity_drops += 1
+
+    def miss(self, key: bytes, op: str) -> None:
+        self.drain()
+        entry = self.evicted.pop(key, None)
+        if entry is None:
+            return
+        tenant, evictor, at, bucket, chain = entry
+        if self.clock() - at > REUSE_WINDOW_S:
+            self._count(tenant, bucket, False, chain)
+            return
+        self.slots[tenant, op] += 1
+        if evictor != tenant:
+            self.slots[tenant, op + "_cross"] += 1
+        self.tokens[tenant, op] += self.tokens_per_slot
+        self._count(tenant, bucket, True, chain)
+
+    def stored(self, key: bytes) -> None:
+        """The key is back in the pool, written by a request that did not look first."""
+        self.miss(key, "store")
+
+    def p_return(self, tenant: int) -> Callable[[float], float | None]:
+        """The chance a chain of this tenant idle `age` seconds is asked for again."""
+        everyone = self._row(-1)
+        if sum(cell[1] for cell in everyone) < REUSE_MIN_TRIALS:
+            return lambda age: None
+        own = self.curve.get(tenant)
+
+        def p(age: float) -> float | None:
+            b = self.bucket(age)
+            if self.support[b] < REUSE_MIN_SUPPORT:
+                return None  # too few independent chains: no ranking, plain LRU order
+            r, n = everyone[b]
+            prior = (r + 0.5) / (n + 1.0)  # the global curve, smoothed
+            if own is None:
+                return prior
+            return (own[b][0] + REUSE_PRIOR * prior) / (own[b][1] + REUSE_PRIOR)
+
+        return p
+
+    def export(self) -> dict:
+        self.drain()
+        tenants = sorted({t for t, _ in self.slots})
+        oldest = next(iter(self.evicted.values()), None)
+        names = ("evicted", "evicted_cross")
+        names += tuple(n for op in REUSE_OPS for n in (op, op + "_cross"))
+        return dict(
+            window_s=REUSE_WINDOW_S,
+            ops=list(REUSE_OPS),
+            reuse_epoch=self.epoch,
+            remembered=len(self.evicted),
+            oldest_age_s=0.0 if oldest is None else max(0.0, self.clock() - oldest[2]),
+            capacity_drops=self.capacity_drops,
+            expired_negatives=self.expired_negatives,
+            tenants=[
+                [
+                    t,
+                    *(self.slots[t, name] for name in names),
+                    *(self.tokens[t, op] for op in REUSE_OPS),
+                ]
+                for t in tenants
+            ],
+            curve={str(t): row for t, row in self.curve.items() if t == -1},
+        )
 
 
 class PoolIndex:
@@ -371,6 +808,20 @@ class PoolIndex:
             False  # a reset retires many slots and announces them as one `cleared`
         )
         self.survivors: list[bytes] = []  # keys a reset retired that a peer copy keeps
+        self.n_quarantined = (
+            0  # slots no longer usable (quarantined) or waiting on readers (dead)
+        )
+        self.n_dead = 0
+        self.meter = PoolMeter(self)
+        self.reuse = ReuseHistory(
+            clock, chunk_tokens / max(1, len(self.group_ids)) if chunk_tokens else 0.0
+        )
+        # Live policy (op_set_policy, from the gateway). Off keeps plain oldest-first order.
+        self.evict_value = False
+        self.value_scored = 0  # victim plans ranked by value
+        self.value_reordered = (
+            0  # of those, plans whose order differs from plain LRU order
+        )
 
     # --- primitives ---
 
@@ -404,6 +855,7 @@ class PoolIndex:
             raise RuntimeError("shared pool: slot no longer holds that block")
 
     def _hash_in(self, slot: int, key: bytes) -> None:
+        self.meter.advance()
         self.key[slot] = key
         self.by_key.setdefault(key, []).append(slot)
         tenant, cls = self.tenant[slot], self.cls[slot]
@@ -413,6 +865,7 @@ class PoolIndex:
             self.batch_used[tenant] += 1
 
     def _hash_out(self, slot: int) -> None:
+        self.meter.advance()
         key = self.key[slot]
         copies = self.by_key[key]
         copies.remove(slot)
@@ -472,6 +925,7 @@ class PoolIndex:
 
     def _retire(self, slot: int) -> None:
         """Take a READY slot out of the index. A pinned slot waits for its readers."""
+        self.meter.advance()
         key = self.key[slot]
         del self.lru[slot]
         tenant = self.tenant[slot]
@@ -488,7 +942,9 @@ class PoolIndex:
         if not self.quiet and not self._ready_copy(key, slot):
             self._emit("removed", slot, key)
         if self.pins[slot]:
+            self.meter.advance()
             self.phase[slot] = DEAD
+            self.n_dead += 1
         else:
             self.nevict -= 1
             self._free(slot)
@@ -517,11 +973,18 @@ class PoolIndex:
         if not self.tenant_pinned[self.tenant[slot]]:
             del self.tenant_pinned[self.tenant[slot]]
         if self.phase[slot] == DEAD:
+            self.meter.advance()
+            self.n_dead -= 1
             self._free(slot)
         elif self.phase[slot] == READY:
             self.nevict += 1
 
     def _touch(self, slot: int) -> None:
+        self.reuse.hit(
+            self.tenant[slot],
+            self.clock() - self.used_at[slot],
+            (self.tenant[slot], self.conv[slot] or ~slot),
+        )
         self.lru.move_to_end(slot)
         self.tenant_lru[self.tenant[slot]].move_to_end(slot)
         self.recency += 1
@@ -605,14 +1068,16 @@ class PoolIndex:
         taken: set[int],
         protected: set[bytes],
         writing: tuple[int, int] = (0, 0),
+        window: int = CHAIN_WINDOW,
+        limit: int = 1 << 62,
     ) -> Iterable[Chunk]:
-        """The tenant's evictable chunks: its oldest CHAIN_WINDOW prefix chains, each whole
+        """The tenant's evictable chunks: its oldest `window` prefix chains, each whole
         and tail first. A chain is never left with a block beyond a hole: from the tail down,
         the first block that must stay (pinned, protected, of another class than the pick
         takes, or below a write in flight) keeps every block under it as well."""
         done: set[int] = set()
         seen_chains: set[int] = set()
-        yielded = scanned = 0
+        yielded = scanned = total = 0
         for slot in list(self.tenant_lru.get(tenant, ())):
             if slot in done:
                 continue
@@ -630,7 +1095,7 @@ class PoolIndex:
                 members, ceiling = [slot], NO_WRITE
             scanned += 1
             blocked = False
-            produced = 0
+            chain_chunks: list[Chunk] = []
             for member in members:
                 if member in done:
                     continue
@@ -645,10 +1110,13 @@ class PoolIndex:
                 if not done.isdisjoint(pieces):
                     continue  # the twin of a chunk just yielded
                 done.update(pieces)
-                produced += 1
-                yield self._chunk(pieces)
-            yielded += produced > 0
-            if yielded >= CHAIN_WINDOW or scanned >= CHAIN_SCAN:
+                chain_chunks.append(self._chunk(pieces))
+            # limit is hard: a chain that does not fit is cut (tail first, as it would go anyway).
+            chain_chunks = chain_chunks[: max(0, limit - total)]
+            yield from chain_chunks
+            yielded += bool(chain_chunks)
+            total += len(chain_chunks)
+            if yielded >= window or scanned >= CHAIN_SCAN or total >= limit:
                 return
 
     def _active(self, requester: int | None = None) -> set[int]:
@@ -675,9 +1143,37 @@ class PoolIndex:
         oldest = {t: self.stamp[next(iter(lru))] for t, lru in self.tenant_lru.items()}
 
         def chunks_of(tenant: int, batch_only: bool, taken: set[int]):
+            if self.evict_value:
+                return self._chunks_of(
+                    tenant,
+                    batch_only,
+                    taken,
+                    protected,
+                    (requester, conv),
+                    EVICT_VALUE_CHAINS,
+                    EVICT_VALUE_CHUNKS,
+                )
             return self._chunks_of(
                 tenant, batch_only, taken, protected, (requester, conv)
             )
+
+        def by_value(chunks: Iterable[Chunk]) -> list[Chunk]:
+            chunks = list(chunks)
+            if not chunks:
+                return chunks
+            now = self.clock()
+            ordered = order_by_value(
+                chunks,
+                lambda c: now - max(self.used_at[s] for s in c.members),
+                self.reuse.p_return(chunks[0].tenant),
+                self.chunk_tokens,
+            )
+            # How often does value order differ from what plain LRU order would have done?
+            self.value_scored += 1
+            plain = order_chunks(chunks)
+            if [c.members for c in ordered] != [c.members for c in plain]:
+                self.value_reordered += 1
+            return ordered
 
         chosen = select_victims(
             n,
@@ -690,6 +1186,7 @@ class PoolIndex:
             chunks_of,
             partial,
             self.no_floor,
+            by_value if self.evict_value else order_chunks,
         )
         if chosen is None:
             return None
@@ -711,14 +1208,25 @@ class PoolIndex:
             else self.evict_age_s + EVICT_AGE_ALPHA * (age - self.evict_age_s)
         )
         self.counts["evict_" + reason] += 1
+        self.reuse.evict(
+            self.key[slot],
+            self.tenant[slot],
+            requester,
+            age,
+            (self.tenant[slot], self.conv[slot] or ~slot),
+        )
+        if reason == "batch_cap":
+            self.meter.event("batch_cap")
         if self.tenant[slot] != requester:
             self.counts["evict_cross_tenant"] += 1
+            self.meter.displaced(self.tenant[slot], reason)
 
     # --- ops. Each takes the calling rank first. ---
 
     def op_lookup(self, rank, key, touch=False):
         slot = self._best(key)
         if slot < 0:
+            self.reuse.miss(key, "probe")
             return [MISSING, -1, 0, -1]
         if touch and self.phase[slot] == READY:
             self._touch(slot)
@@ -745,6 +1253,7 @@ class PoolIndex:
         comes back MISSING with PIN_REFUSED as its writer.
         """
         tenant = self._owner(owner)[0]
+        self.meter.advance()
         self.last_seen[tenant] = self.clock()
         slots = [self._best(key) for key in keys]
         ready = {s for s in slots if s >= 0 and self.phase[s] == READY}
@@ -759,6 +1268,7 @@ class PoolIndex:
         replies = []
         for slot in slots:
             if slot < 0:
+                self.reuse.miss(keys[len(replies)], "lease")
                 replies.append([MISSING, -1, 0, -1])
             elif self.phase[slot] == READY and refused:
                 replies.append([MISSING, -1, 0, PIN_REFUSED])
@@ -866,6 +1376,7 @@ class PoolIndex:
         if not all(0 < len(key) <= KEY_MAX for key in keys):
             raise ValueError("bad pool key")
         tenant, cls, conv = self._owner(owner)
+        self.meter.advance()
         self.last_seen[tenant] = self.clock()
         keep = set(protected) | set(keys)
         slots: list[int] = []
@@ -887,6 +1398,7 @@ class PoolIndex:
                 slot = self.free.pop()
             else:
                 break
+            self.reuse.stored(key)
             self.phase[slot], self.pins[slot], self.writer[slot] = WRITING, 0, rank
             self.gen[slot] += 1
             self.tenant[slot], self.cls[slot], self.conv[slot] = tenant, cls, conv
@@ -897,6 +1409,8 @@ class PoolIndex:
             if conv:
                 self.writing_chain.setdefault((tenant, conv), set()).add(slot)
             slots.append(slot)
+        if len(slots) < len(keys):
+            self.meter.event("blocked")
         return [slots, [self.gen[s] for s in slots], evicted]
 
     def op_publish(self, rank, items):
@@ -905,6 +1419,8 @@ class PoolIndex:
             self._own_write(rank, slot, key, gen)
             self._make_ready(slot)
             self.counts["writes"] += 1
+        if items:
+            self.meter.event("stored", len(items))
 
     def op_abort(self, rank, slot, key, gen):
         self._own_write(rank, slot, key, gen)
@@ -917,7 +1433,9 @@ class PoolIndex:
         self._own_write(rank, slot, key, gen)
         self._hash_out(slot)
         self._write_over(slot)
+        self.meter.advance()
         self.phase[slot] = QUARANTINED
+        self.n_quarantined += 1
         self.counts["quarantined"] += 1
 
     def op_pin(self, rank, key, slot, gen):
@@ -962,9 +1480,11 @@ class PoolIndex:
         if n <= 0:
             return []
         tenant, _, conv = self._owner(owner)
+        self.meter.advance()
         self.last_seen[tenant] = self.clock()
         victims = self._victims(n, set(protected), tenant, conv=conv)
         if victims is None:
+            self.meter.event("blocked")
             return None
         taken = []
         for reason, slot in victims:
@@ -989,6 +1509,7 @@ class PoolIndex:
         if given, is the tenant whose request this was: it counts as active, and blocks
         another conversation of the same tenant wrote become that conversation's."""
         tenant, _, conv = self._owner(owner)
+        self.meter.advance()
         self.last_seen[tenant] = self.clock()
         for key in keys:
             slot = self._best(key)
@@ -1011,11 +1532,22 @@ class PoolIndex:
         entry is ignored; an empty list gives every tenant its floor back."""
         self.no_floor = {t for t in tenants if type(t) is int and 0 < t < TENANT_MAX}
 
+    def op_set_policy(self, rank, policy):
+        """The gateway's live knobs for the pool: {"evict_value": bool}. Unknown names and
+        wrong types are ignored; returns what is in force."""
+        if isinstance(policy, dict) and type(policy.get("evict_value")) is bool:
+            self.evict_value = policy["evict_value"]
+        return dict(evict_value=self.evict_value)
+
     def op_reset(self, rank, drop_ready):
         """Forget what this rank holds: pins, reservations, unpublished writes.
 
-        drop_ready also retires the READY blocks this rank wrote (a cache reset).
+        drop_ready also retires the READY blocks this rank wrote (a cache reset). That is the
+        arm boundary for the reuse history too (pending evicted keys, learned p_return); a
+        rank that only reconnects (no drop_ready) leaves it alone.
         """
+        if drop_ready:
+            self.reuse.reset()
         for slot in list(self.rank_pins[rank]):
             self._unpin_all(rank, slot)
         cleared = False
@@ -1069,6 +1601,16 @@ class PoolIndex:
     def op_counts(self, rank):
         return self.snapshot()
 
+    def op_meter(self, rank):
+        """Cumulative per-tenant slot-seconds (see PoolMeter). Read-only; tenant numbers only."""
+        return dict(
+            self.meter.export(),
+            reuse=self.reuse.export(),
+            evict_value=self.evict_value,
+            evict_value_scored=self.value_scored,
+            evict_value_reordered=self.value_reordered,
+        )
+
     def op_residency(self, rank, limit=1 << 20, detail=False):
         """READY blocks, oldest first, with the rank that wrote each: [version, [[key, writer]...]].
 
@@ -1112,11 +1654,14 @@ class PoolIndex:
                 self._hash_out(slot)
                 self._write_over(slot)
                 self.phase[slot] = QUARANTINED
+                self.n_quarantined += 1
                 self.held[rank].append(slot)
                 self.counts["quarantined"] += 1
 
     def release_held(self, rank: int) -> int:
         slots, self.held[rank] = self.held[rank], []
+        self.meter.advance()
+        self.n_quarantined -= len(slots)
         for slot in slots:
             self._free(slot)
         return len(slots)
@@ -1184,6 +1729,8 @@ class PoolIndex:
             s for s in range(self.slots) if phase[s] in (READY, WRITING)
         )
         assert all(phase[s] == QUARANTINED for r in self.held.values() for s in r)
+        assert self.n_quarantined == phase.count(QUARANTINED)
+        assert self.n_dead == phase.count(DEAD)
         held_slots = [s for s in range(self.slots) if phase[s] in (READY, WRITING)]
         assert sum(self.used.values()) == len(held_slots)
         assert self.used == Counter(self.tenant[s] for s in held_slots)
@@ -1604,10 +2151,12 @@ class Server:
             if name == "residency":
                 return [0, []]
             raise RuntimeError("index not initialized")
-        if link.role == "observer" and name not in ("residency", "counts"):
+        if link.role == "observer" and name not in ("residency", "counts", "meter"):
             raise RuntimeError("observers are read-only")
         if name == "counts":
             return self._counts()
+        if name == "meter":
+            return dict(self.index.op_meter(link.rank), epoch=self.epoch)
         return getattr(self.index, "op_" + name)(link.rank, *args)
 
     def _attach(
