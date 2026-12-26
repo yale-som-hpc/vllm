@@ -88,12 +88,16 @@ def test_bad_values_are_rejected(monkeypatch, value):
         create_scheduler(scheduling_policy="priority")
 
 
-def test_budget_must_cover_one_prefill_chunk(monkeypatch):
-    monkeypatch.setenv("SOM_STEP_PREFILL_BUDGET", "10")
-    scheduler = create_scheduler(scheduling_policy="priority")
-    scheduler.prefill_chunk_alignment = 64
+def test_budget_must_cover_one_mamba_block(monkeypatch):
+    scheduler, _ = make(
+        monkeypatch, step=1000, block_size=1216, enable_prefix_caching=True
+    )
+    scheduler._validate_step_prefill_budget()  # no Mamba split: any budget fits
+    scheduler.need_mamba_block_aligned_split = True
     with pytest.raises(ValueError, match="SOM_STEP_PREFILL_BUDGET"):
-        scheduler._validate_prefill_chunk_alignment()
+        scheduler._validate_step_prefill_budget()
+    scheduler.step_prefill_budget = 1216
+    scheduler._validate_step_prefill_budget()
 
 
 def test_long_interactive_prompt_is_spread_while_a_decode_runs(monkeypatch):
@@ -198,3 +202,131 @@ def test_one_token_remainder_is_padded_not_starved(monkeypatch):
     scheduler.add_request(second)
     output = scheduler.schedule()
     assert output.num_scheduled_tokens["b"] == 9
+
+
+def mamba_scheduler(monkeypatch, step=1700):
+    scheduler, run = make(
+        monkeypatch,
+        step=step,
+        block_size=1216,
+        enable_prefix_caching=True,
+    )
+    # The real Mamba split (block size 1216) decides where chunks may end.
+    scheduler.need_mamba_block_aligned_split = True
+    assert scheduler.prefill_chunk_alignment == 1
+    return scheduler, run
+
+
+def test_mamba_chunks_end_on_block_boundaries_under_the_cap(monkeypatch):
+    scheduler, run = mamba_scheduler(monkeypatch)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1)
+    chunks = []
+    while "agent0" in scheduler.requests:
+        run()
+        chunks.append(run.last["prefill"]["agent0"])
+    assert chunks == [1216, 1216, 1216, 1216, 1136]
+
+
+def test_capped_prompt_that_splits_to_zero_does_not_block_later_requests(
+    monkeypatch,
+):
+    scheduler, run = mamba_scheduler(monkeypatch)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "first", 1, 6000, CHAT, max_tokens=1)
+    run()  # first: 1216 and now runs as a prefill
+    add(scheduler, "big", 1, 3000, CHAT, max_tokens=1)
+    add(scheduler, "small", 1, 200, CHAT, max_tokens=1)
+    for request in ("big0", "small0"):
+        scheduler.requests[request].arrival_time = (
+            scheduler.requests["first0"].arrival_time + 1
+        )
+    run()
+    # first takes 1216, leaving 484: below a block for big, enough for small.
+    assert run.last["prefill"]["first0"] == 1216
+    assert "big0" not in run.last["prefill"]
+    assert run.last["prefill"]["small0"] == 200
+
+
+def test_oldest_gets_a_whole_block_past_a_small_remainder(monkeypatch, tmp_path):
+    path = tmp_path / "s.jsonl"
+    monkeypatch.setenv("SOM_STEP_LOG", str(path))
+    scheduler, run = mamba_scheduler(monkeypatch)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "young", 1, 6000, CHAT, max_tokens=1)
+    run()
+    # A prompt of its own: no prefix hit from young's cached blocks.
+    old = create_requests(
+        num_requests=2, num_tokens=3000, max_tokens=1, req_ids=["x", "old0"]
+    )[1]
+    old.priority = CHAT
+    scheduler.add_request(old)
+    old.arrival_time = scheduler.requests["young0"].arrival_time - 1
+    run()
+    assert run.last["prefill"] == {"young0": 1216, "old0": 1216}
+    scheduler.step_log.close()
+    last = [
+        r for r in map(json.loads, path.read_text().splitlines()) if r["type"] == "step"
+    ][-1]
+    assert last["prefill_overrun"] == 1216 - (1700 - 1216)
+    assert last["prefill_overrun_reason"] == "oldest_interactive_progress"
+    while scheduler.requests.keys() - {"chat0"}:
+        run()  # everything still finishes
+
+
+def test_guarantee_ends_on_the_boundary_from_an_unaligned_start():
+    from vllm.v1.core.sched.step_prefill_budget import StepPrefillPool
+
+    # A prefix hit left the prompt 64 tokens into a 1216-token block.
+    pool = StepPrefillPool(1700, 1216, 3000, "old")
+    pool.left = 0
+    assert pool.usable(3000, 64, 0, "old") == 1216 - 64
+    assert pool.usable(500, 64, 0, "old") == 500  # finishes the prompt
+    assert pool.usable(3000, 64, 0, "other") == 0
+    pool.left = 1700
+    # Partial chunks end on the grid: from 64, 1700 tokens reach 1216 only.
+    assert pool.usable(3000, 64, 0, "other") == 1216 - 64
+    assert pool.usable(3000, 1216, 0, "other") == 1216
+
+
+def test_demand_ignores_waiting_requests_that_cannot_run(monkeypatch):
+    from vllm.v1.request import RequestStatus
+
+    scheduler, run = make(monkeypatch, step=1700)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "agent", 1, 3000, CHAT, max_tokens=1)
+    assert scheduler._interactive_prefill_demand(1700) == (1700, "agent0")
+    request = scheduler.requests["agent0"]
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler._interactive_prefill_demand(1700) == (0, None)
+    request.status = RequestStatus.WAITING
+    scheduler.max_num_active_reqs = len(scheduler.running)
+    assert scheduler._interactive_prefill_demand(1700) == (0, None)
+
+
+def test_parked_interactive_request_does_not_starve_running_bulk(monkeypatch):
+    from vllm.v1.request import RequestStatus
+
+    scheduler, run = make(monkeypatch, step=1700)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "bulk", 1, 5000, BULK, max_tokens=1)
+    run()
+    assert total(run.last["prefill"], "bulk") == 1700
+    add(scheduler, "agent", 1, 3000, CHAT, max_tokens=1)
+    scheduler.requests["agent0"].status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    run()
+    assert total(run.last["prefill"], "bulk") == 1700
+
+
+def test_finishing_decode_does_not_count_as_a_decode(monkeypatch):
+    scheduler, run = make(monkeypatch, step=1700)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    scheduler._needs_no_more_steps = lambda request: request.request_id == "chat0"
+    add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1)
+    assert run()["agent0"] == 6000

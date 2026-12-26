@@ -24,7 +24,6 @@ Unset leaves the scheduler unchanged.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
 
 BUDGET_ENV = "SOM_STEP_PREFILL_BUDGET"
 
@@ -68,24 +67,31 @@ class StepPrefillPool:
     def capped(self) -> bool:
         return self.deferred > 0
 
-    def usable(
-        self,
-        remaining: int,
-        priority: int,
-        request_id: str,
-        usable_in: Callable[[int, int], int],
-    ) -> int:
-        """Tokens of a prefill with `remaining` tokens this step may take.
+    def usable(self, remaining: int, start: int, priority: int, request_id: str) -> int:
+        """Tokens of a prefill with `remaining` tokens, starting at position
+        `start`, that may be scheduled this step.
 
-        `usable_in(remaining, left)` rounds a partial chunk down to the prefill
-        alignment. The oldest priority-0 request gets one aligned chunk even
-        with nothing left.
+        A chunk that does not finish the prompt ends on the alignment grid, so
+        a partial chunk that cannot reach the next grid point is worth nothing.
+        The oldest priority-0 request gets the tokens up to its next grid point
+        even with nothing left, so a start off the grid (a prefix-cache hit)
+        still ends on it.
         """
         left = self.left - (self.reserved if priority > 0 else 0)
-        usable = usable_in(remaining, left) if left > 0 else 0
+        if remaining <= left:
+            usable = remaining
+        elif left > 0:
+            usable = max((start + left) // self.alignment * self.alignment - start, 0)
+        else:
+            usable = 0
         if request_id == self.oldest_id:
-            usable = max(usable, min(remaining, self.alignment))
+            to_grid = self.alignment - start % self.alignment
+            usable = max(usable, min(remaining, to_grid))
         return usable
+
+    def give_back(self, tokens: int) -> None:
+        """Return the prefill tokens of a request preempted in this step."""
+        self.left += tokens
 
     def release_reserve(self) -> None:
         """Stop holding budget back for priority-0 prefill."""

@@ -551,6 +551,7 @@ class Scheduler(SchedulerInterface):
         )
         if self.prefill_chunk_alignment > 1:
             self._validate_prefill_chunk_alignment()
+        self._validate_step_prefill_budget()
         # Only split at shared-prefix junctions the manager can publish.
         self.mamba_shared_prefix_checkpoint = (
             self.mamba_partial_cache_hit
@@ -653,6 +654,24 @@ class Scheduler(SchedulerInterface):
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
 
+    def _step_prefill_alignment(self) -> int:
+        """Granularity of a prefill chunk that does not finish its prompt: the
+        Mamba block size when states are cached at block boundaries, else the
+        prefill chunk alignment."""
+        alignment = max(self.prefill_chunk_alignment, 1)
+        if self.need_mamba_block_aligned_split:
+            return lcm(alignment, self.cache_config.block_size)
+        return alignment
+
+    def _validate_step_prefill_budget(self) -> None:
+        budget = self.step_prefill_budget
+        alignment = self._step_prefill_alignment()
+        if budget is not None and budget < alignment:
+            raise ValueError(
+                "SOM_STEP_PREFILL_BUDGET must be at least the prefill chunk "
+                f"alignment ({alignment})."
+            )
+
     def _validate_prefill_chunk_alignment(self) -> None:
         """Reject configs under which an aligned prefill could never advance."""
         alignment = self.prefill_chunk_alignment
@@ -680,12 +699,6 @@ class Scheduler(SchedulerInterface):
         if guard is not None and guard.budget is not None and guard.budget < alignment:
             raise ValueError(
                 "SOM_BULK_STEP_BUDGET must be at least the prefill chunk "
-                f"alignment ({alignment})."
-            )
-        step_budget = self.step_prefill_budget
-        if step_budget is not None and step_budget < alignment:
-            raise ValueError(
-                "SOM_STEP_PREFILL_BUDGET must be at least the prefill chunk "
                 f"alignment ({alignment})."
             )
         if config.disable_chunked_mm_input:
@@ -1000,14 +1013,15 @@ class Scheduler(SchedulerInterface):
         # one pool (see core/sched/step_prefill_budget.py).
         step_pool: StepPrefillPool | None = None
         if self.step_prefill_budget is not None and any(
-            not r.is_prefill_chunk for r in self.running
+            not r.is_prefill_chunk and not self._needs_no_more_steps(r)
+            for r in self.running
         ):
             demand, oldest_id = self._interactive_prefill_demand(
                 self.step_prefill_budget
             )
             step_pool = StepPrefillPool(
                 self.step_prefill_budget,
-                self.prefill_chunk_alignment,
+                self._step_prefill_alignment(),
                 demand,
                 oldest_id,
             )
@@ -1085,9 +1099,9 @@ class Scheduler(SchedulerInterface):
                 wanted = min(num_new_tokens, token_budget, input_budget - draft_slots)
                 usable = step_pool.usable(
                     num_new_tokens,
+                    request.num_computed_tokens,
                     request.priority,
                     request.request_id,
-                    self._long_prefill_usable,
                 )
                 step_pool.deferred += wanted - min(wanted, usable)
                 if usable <= 0:
@@ -1234,6 +1248,8 @@ class Scheduler(SchedulerInterface):
                                 )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
+                            if step_pool is not None and preempted_req.is_prefill_chunk:
+                                step_pool.give_back(restored)
                             token_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
@@ -1867,9 +1883,9 @@ class Scheduler(SchedulerInterface):
                             )
                         usable = step_pool.usable(
                             remaining,
+                            request.num_tokens - remaining,
                             request.priority,
                             request.request_id,
-                            self._long_prefill_usable,
                         )
                         step_pool.deferred += min(
                             request_token_budget, remaining
@@ -1953,6 +1969,13 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            if is_step_capped:
+                                # The step cap left less than the next block
+                                # boundary; later requests may still fit.
+                                self._free_unscheduled_encoder_cache(request)
+                                count_skip("step_budget")
+                                skip_request(request_queue)
+                                continue
                             if self._skips_blocked_long(
                                 request, request.num_tokens - num_computed_tokens
                             ):
@@ -4021,22 +4044,44 @@ class Scheduler(SchedulerInterface):
         ) or any(r.priority <= 0 for r in self.running)
 
     def _interactive_prefill_demand(self, cap: int) -> tuple[int, str | None]:
-        """Prefill tokens priority <= 0 requests still need (counted up to
-        `cap`) and the id of the oldest of them, waiting or prefilling."""
+        """Prefill tokens priority <= 0 requests can take this step (counted up
+        to `cap`) and the id of the oldest of them.
+
+        Running prefills count. A waiting request counts only if it can be
+        admitted this step: it is not parked on a remote KV load, grammar or
+        streaming input, a running slot is free for it, and KV blocks are free.
+        """
         demand = 0
         oldest: Request | None = None
-        candidates = itertools.chain(
-            (r for r in self.running if r.is_prefill_chunk),
-            self.kv_holding_waiting,
-            self.waiting,
-        )
-        for r in candidates:
-            if r.priority > 0:
-                continue
+
+        def count(r: Request) -> None:
+            nonlocal demand, oldest
             demand = min(cap, demand + max(r.num_tokens - r.num_computed_tokens, 0))
             if oldest is None or r.arrival_time < oldest.arrival_time:
                 oldest = r
+
+        for r in self.running:
+            if r.priority <= 0 and r.is_prefill_chunk:
+                count(r)
+        free_slots = self.max_num_active_reqs - (
+            len(self.running) + self.num_waiting_for_streaming_input
+        )
+        if self.kv_cache_manager.get_num_free_blocks() > 0:
+            for r in itertools.chain(self.kv_holding_waiting, self.waiting):
+                if free_slots <= 0:
+                    break
+                if r.priority > 0 or not self._admittable_now(r):
+                    continue
+                free_slots -= 1
+                count(r)
         return demand, None if oldest is None else oldest.request_id
+
+    def _admittable_now(self, request: Request) -> bool:
+        """Whether a waiting request is not parked on something outside the
+        scheduler (side-effect free, unlike _handle_blocked_waiting_request)."""
+        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            return request.request_id in self.finished_recving_kv_req_ids
+        return request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
 
     def _interactive_decode_running(self) -> bool:
         """Whether a priority <= 0 request is running in decode."""
