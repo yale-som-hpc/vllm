@@ -981,9 +981,7 @@ class Scheduler(SchedulerInterface):
             if bulk_guard_active:
                 bulk_step_left = guard.budget
                 bulk_decodes_cap = guard.decodes
-                bulk_decodes = sum(
-                    1 for r in self.running if r.priority > 0 and not r.is_prefill_chunk
-                )
+                bulk_decodes = sum(1 for r in self.running if r.priority > 0)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1461,6 +1459,9 @@ class Scheduler(SchedulerInterface):
                         (
                             bulk_decodes_cap is not None
                             and bulk_decodes >= bulk_decodes_cap
+                            # A request holding KV blocks is already admitted;
+                            # holding it back only ties up its blocks and load slot.
+                            and not self._holds_kv_blocks(request)
                         )
                         or (bulk_step_left is not None and bulk_step_left <= 0)
                     )
@@ -1468,10 +1469,11 @@ class Scheduler(SchedulerInterface):
                     # The guard's bulk limits are used up for this step. Stop
                     # before the prefix-cache and connector lookups.
                     bulk_admits_blocked += 1
-                    bulk_deferred += min(
-                        request.num_tokens - request.num_computed_tokens,
-                        token_budget,
-                    )
+                    if bulk_step_left is not None and bulk_step_left <= 0:
+                        bulk_deferred += min(
+                            request.num_tokens - request.num_computed_tokens,
+                            token_budget,
+                        )
                     if stops_on_blocked_bulk(request, request_queue):
                         exit_reason = "bulk_guard"
                         break
@@ -1715,6 +1717,24 @@ class Scheduler(SchedulerInterface):
                     take_async_kv = False
                     continue
 
+                if (
+                    load_kv_async
+                    and bulk_guard_active
+                    and bulk_decodes_cap is not None
+                    and bulk_decodes >= bulk_decodes_cap
+                    and request.priority > 0
+                    and not self._holds_kv_blocks(request)
+                ):
+                    # Do not start a bulk KV load the decode cap would hold back
+                    # once it completes: it would occupy a load slot meanwhile.
+                    bulk_admits_blocked += 1
+                    if stops_on_blocked_bulk(request, request_queue):
+                        exit_reason = "bulk_guard"
+                        break
+                    count_skip("bulk_guard")
+                    skip_request(request_queue)
+                    continue
+
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -1757,6 +1777,14 @@ class Scheduler(SchedulerInterface):
                     if is_bulk_capped:
                         assert bulk_step_left is not None
                         remaining = request.num_tokens - num_computed_tokens
+                        if did_prefix_cache_lookup and self.prefix_replay_tokens:
+                            # The replay below rewinds the hit; size the chunk
+                            # from where the compute will start.
+                            remaining += (
+                                0
+                                if window_loaded
+                                else min(self.prefix_replay_tokens, num_computed_tokens)
+                            )
                         usable = self._long_prefill_usable(remaining, bulk_step_left)
                         bulk_deferred += min(request_token_budget, remaining) - min(
                             request_token_budget, max(usable, 0)
@@ -1769,7 +1797,10 @@ class Scheduler(SchedulerInterface):
                             count_skip("bulk_guard")
                             skip_request(request_queue)
                             continue
-                        request_token_budget = min(request_token_budget, usable)
+                        if usable < remaining:
+                            # Clip only when the cap binds. A request that fits
+                            # may exceed the budget by its spec padding.
+                            request_token_budget = min(request_token_budget, usable)
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -2073,6 +2104,8 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                    if request.priority > 0:
+                        bulk_decodes += 1
                     skip_request(request_queue)
                     continue
 
@@ -2114,12 +2147,7 @@ class Scheduler(SchedulerInterface):
                 if is_bulk_capped:
                     assert bulk_step_left is not None
                     bulk_step_left -= num_new_tokens
-                if (
-                    bulk_decodes_cap is not None
-                    and request.priority > 0
-                    and num_computed_tokens + num_new_tokens >= request.num_tokens
-                ):
-                    # Finishes its prompt this step, so it decodes from the next.
+                if request.priority > 0:
                     bulk_decodes += 1
                 request.status = RequestStatus.RUNNING
                 request.num_blocked_skips = 0

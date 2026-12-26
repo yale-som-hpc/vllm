@@ -3,11 +3,16 @@
 """SOM_BULK_STEP_BUDGET / SOM_BULK_STEP_DECODES: bulk limits while interactive
 work is present."""
 
+from unittest.mock import Mock
+
 import pytest
 
+from tests.v1.kv_connector.unit.utils import create_model_runner_output
+from vllm.v1.core.sched.output import SchedulerOutput  # noqa: F401
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
 
-from .utils import create_requests, create_scheduler
+from .utils import create_requests, create_scheduler, mock_kv
 
 BULK, CHAT = 1, 0
 
@@ -60,12 +65,12 @@ def make(monkeypatch, budget=None, decodes=None, hold_ms=None, **kwargs):
     return scheduler, step, clock
 
 
-def add(scheduler, prefix, n, tokens, priority, max_tokens=1000):
+def add(scheduler, prefix, n, tokens, priority, max_tokens=1000, first=0):
     for request in create_requests(
         num_requests=n,
         num_tokens=tokens,
         max_tokens=max_tokens,
-        req_ids=[f"{prefix}{i}" for i in range(n)],
+        req_ids=[f"{prefix}{first + i}" for i in range(n)],
     ):
         request.priority = priority
         scheduler.add_request(request)
@@ -232,3 +237,82 @@ def test_step_log_reports_the_guard(monkeypatch, tmp_path):
     assert steps[0]["guard_active"] is True
     assert steps[0]["bulk_deferred"] == 200
     assert steps[1]["bulk_deferred"] == 0 or steps[1]["guard_active"] is True
+
+
+def test_one_token_remainder_is_padded_not_starved(monkeypatch):
+    # A full prefix hit leaves 1 token, which a spec-decode scheduler pads to
+    # 1 + num_spec. The cap must not clip it below the padding.
+    scheduler, step, _ = make(monkeypatch, budget=600, enable_prefix_caching=True)
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=97,
+        same_prompt=True,
+        max_tokens=1,
+        req_ids=["a", "b"],
+    )
+    first.priority = second.priority = BULK
+    scheduler.add_request(first)
+    step()  # no interactive work: a prefills and finishes
+    add(scheduler, "chat", 1, 16, CHAT)
+    step()
+    scheduler.num_spec_tokens = 8
+    scheduler.num_sampled_tokens_per_step = 1
+    scheduler.add_request(second)
+    scheduled = scheduler.schedule().num_scheduled_tokens
+    assert scheduled["b"] == 9
+
+
+def _kv_scheduler(monkeypatch, decodes):
+    scheduler, step, clock = make(
+        monkeypatch,
+        decodes=decodes,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=True),
+    )
+    loads = {"bulk1": 32}
+    scheduler.connector.get_num_new_matched_tokens = Mock(
+        side_effect=lambda request, computed: (
+            (loads[request.request_id], True)
+            if request.request_id in loads and request.num_computed_tokens == 0
+            else (0, False)
+        )
+    )
+    return scheduler, step, loads
+
+
+def test_decode_cap_does_not_start_a_new_bulk_kv_load(monkeypatch):
+    scheduler, step, _ = _kv_scheduler(monkeypatch, decodes=1)
+    add(scheduler, "bulk", 1, 100, BULK)
+    step()
+    add(scheduler, "chat", 1, 16, CHAT)
+    add(scheduler, "bulk", 1, 100, BULK, first=1)  # starts an async load
+    scheduler.schedule()
+    assert scheduler.requests["bulk1"].status == RequestStatus.WAITING
+    assert not scheduler._kv_transfer_req_ids
+
+
+def test_decode_cap_exempts_a_bulk_request_already_holding_kv(monkeypatch):
+    scheduler, step, _ = _kv_scheduler(monkeypatch, decodes=1)
+    add(scheduler, "bulk", 2, 100, BULK)
+    step()  # no interactive work: bulk0 runs, bulk1 starts its load
+    assert scheduler.requests["bulk1"].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    add(scheduler, "chat", 1, 16, CHAT)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [scheduler.requests[r] for r in output.num_scheduled_tokens],
+            finished_recving={"bulk1"},
+        ),
+    )
+    scheduled = step()
+    assert "bulk1" in scheduled  # admitted although the decode cap is reached
+    assert scheduler.bulk_guard.decodes == 1
+
+
+def test_decode_cap_counts_prefilling_bulk_requests(monkeypatch):
+    scheduler, step, _ = make(monkeypatch, decodes=2, long_prefill_token_threshold=100)
+    add(scheduler, "chat", 1, 16, CHAT)
+    step()
+    add(scheduler, "bulk", 5, 700, BULK)  # none finishes in one step
+    step()
+    assert len([r for r in scheduler.running if r.priority > 0]) == 2
