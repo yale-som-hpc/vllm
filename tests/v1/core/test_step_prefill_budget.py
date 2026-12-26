@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""SOM_STEP_PREFILL_BUDGET: one cap on the prefill tokens of any step that has
+a decode, priority 0 included."""
+
+import json
+
+import pytest
+
+from vllm.v1.core.sched.output import SchedulerOutput  # noqa: F401
+from vllm.v1.outputs import ModelRunnerOutput
+
+from .test_bulk_step_guard import BULK, CHAT, add, total
+from .utils import create_requests, create_scheduler
+
+
+def make(monkeypatch, step=None, bulk=None, **kwargs):
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    for name, value in (
+        ("SOM_STEP_PREFILL_BUDGET", step),
+        ("SOM_BULK_STEP_BUDGET", bulk),
+        ("SOM_BULK_STEP_DECODES", None),
+        ("SOM_BULK_STEP_HOLD_MS", None),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, str(value))
+    scheduler = create_scheduler(
+        max_num_seqs=64,
+        max_model_len=8192,
+        max_num_batched_tokens=8192,
+        scheduling_policy="priority",
+        **kwargs,
+    )
+    last = {}
+
+    def run():
+        prefilling = {
+            rid
+            for rid, r in scheduler.requests.items()
+            if r.num_computed_tokens < r.num_prompt_tokens
+        }
+        output = scheduler.schedule()
+        last["prefill"] = {
+            rid: n
+            for rid, n in output.num_scheduled_tokens.items()
+            if rid in prefilling
+        }
+        ids = list(output.num_scheduled_tokens)
+        sampled = [
+            [0]
+            if scheduler.requests[rid].num_computed_tokens
+            >= (scheduler.requests[rid].num_tokens)
+            else []
+            for rid in ids
+        ]
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
+        )
+        return output.num_scheduled_tokens
+
+    run.last = last
+    return scheduler, run
+
+
+def prefill_total(run):
+    return sum(run.last["prefill"].values())
+
+
+def trace(monkeypatch, step):
+    scheduler, run = make(monkeypatch, step=step)
+    add(scheduler, "chat", 2, 300, CHAT)
+    add(scheduler, "bulk", 4, 900, BULK)
+    return [run() for _ in range(8)]
+
+
+def test_unset_is_identical(monkeypatch):
+    base = trace(monkeypatch, None)
+    assert make(monkeypatch)[0].step_prefill_budget is None
+    assert trace(monkeypatch, 100000) == base
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-5"])
+def test_bad_values_are_rejected(monkeypatch, value):
+    monkeypatch.setenv("SOM_STEP_PREFILL_BUDGET", value)
+    with pytest.raises(ValueError, match="SOM_STEP_PREFILL_BUDGET"):
+        create_scheduler(scheduling_policy="priority")
+
+
+def test_budget_must_cover_one_prefill_chunk(monkeypatch):
+    monkeypatch.setenv("SOM_STEP_PREFILL_BUDGET", "10")
+    scheduler = create_scheduler(scheduling_policy="priority")
+    scheduler.prefill_chunk_alignment = 64
+    with pytest.raises(ValueError, match="SOM_STEP_PREFILL_BUDGET"):
+        scheduler._validate_prefill_chunk_alignment()
+
+
+def test_long_interactive_prompt_is_spread_while_a_decode_runs(monkeypatch):
+    scheduler, run = make(monkeypatch, step=1700)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1)
+    chunks = []
+    for _ in range(6):
+        scheduled = run()
+        chunks.append(prefill_total(run))
+        assert scheduled["chat0"] == 1  # the decode is never held back
+        if "agent0" not in scheduler.requests:
+            break
+    assert chunks[:4] == [1700, 1700, 1700, 900]
+    assert "agent0" not in scheduler.requests
+
+
+def test_no_cap_without_a_decode(monkeypatch):
+    scheduler, run = make(monkeypatch, step=1700)
+    add(scheduler, "agent", 1, 6000, CHAT, max_tokens=1)
+    assert run()["agent0"] == 6000
+
+
+def test_bulk_guard_and_step_budget_are_one_pool(monkeypatch):
+    scheduler, run = make(monkeypatch, step=1700, bulk=1000)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    add(scheduler, "bulk", 1, 3000, BULK, max_tokens=1)
+    run()
+    assert total(run.last["prefill"], "bulk") == 1000  # the tighter bulk pool
+    add(scheduler, "agent", 1, 3000, CHAT, max_tokens=1)
+    run()
+    # Priority 0 takes the step's budget before the running bulk chunk.
+    assert run.last["prefill"] == {"agent0": 1700}
+    run()
+    assert run.last["prefill"]["agent0"] == 1300
+    assert total(run.last["prefill"], "bulk") == 400  # 1700 less agent0
+    for _ in range(4):
+        run()
+        assert prefill_total(run) <= 1700
+        assert total(run.last["prefill"], "bulk") <= 1000
+
+
+def test_step_budget_binds_when_tighter_than_the_bulk_guard(monkeypatch):
+    scheduler, run = make(monkeypatch, step=500, bulk=1000)
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "bulk", 1, 3000, BULK, max_tokens=1)
+    run()
+    assert total(run.last["prefill"], "bulk") == 500
+
+
+def test_oldest_interactive_prompt_progresses_past_the_budget(monkeypatch, tmp_path):
+    path = tmp_path / "s.jsonl"
+    monkeypatch.setenv("SOM_STEP_LOG", str(path))
+    scheduler, run = make(monkeypatch, step=1700)
+    scheduler.prefill_chunk_alignment = 64
+    add(scheduler, "chat", 1, 16, CHAT, max_tokens=1000)
+    run()
+    add(scheduler, "young", 1, 4000, CHAT, max_tokens=1)
+    run()  # young takes the whole budget
+    add(scheduler, "old", 1, 3000, CHAT, max_tokens=1)
+    scheduler.requests["old0"].arrival_time = (
+        scheduler.requests["young0"].arrival_time - 1
+    )
+    run()
+    # young is ahead in the running list and spends the budget; old still gets
+    # one aligned chunk.
+    assert run.last["prefill"]["young0"] == 1664
+    assert run.last["prefill"]["old0"] == 64
+    scheduler.step_log.close()
+    steps = [
+        r for r in map(json.loads, path.read_text().splitlines()) if r["type"] == "step"
+    ]
+    last = steps[-1]
+    assert last["prefill_capped"] is True
+    assert last["prefill_deferred_tokens"] > 0
+    assert last["prefill_overrun"] == 64 - (1700 - 1664)
+    assert last["prefill_overrun_reason"] == "oldest_interactive_progress"
+    assert steps[0]["prefill_capped"] is False
+    assert steps[0]["prefill_overrun"] == 0
+
+
+def test_one_token_remainder_is_padded_not_starved(monkeypatch):
+    # A full prefix hit leaves 1 token, which a spec-decode scheduler pads to
+    # 1 + num_spec. The cap must not clip it below the padding.
+    scheduler, run = make(monkeypatch, step=600, enable_prefix_caching=True)
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=97,
+        same_prompt=True,
+        max_tokens=1,
+        req_ids=["a", "b"],
+    )
+    first.priority = second.priority = CHAT
+    scheduler.add_request(first)
+    run()  # no decode: a prefills and finishes
+    add(scheduler, "chat", 1, 16, CHAT)
+    run()
+    scheduler.num_spec_tokens = 8
+    scheduler.num_sampled_tokens_per_step = 1
+    scheduler.add_request(second)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["b"] == 9

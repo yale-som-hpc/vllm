@@ -197,6 +197,10 @@ class StepLog:
         guard_active: bool | None = None,
         bulk_deferred: int = 0,
         bulk_admits_blocked: int = 0,
+        prefill_capped: bool = False,
+        prefill_deferred_tokens: int = 0,
+        prefill_overrun: int = 0,
+        prefill_overrun_reason: str | None = None,
     ) -> None:
         """Call after the output is built and before computed tokens advance."""
         tokens = scheduler_output.num_scheduled_tokens
@@ -259,6 +263,10 @@ class StepLog:
             guard_active=guard_active,
             bulk_deferred=bulk_deferred,
             bulk_admits_blocked=bulk_admits_blocked,
+            prefill_capped=prefill_capped,
+            prefill_deferred_tokens=prefill_deferred_tokens,
+            prefill_overrun=prefill_overrun,
+            prefill_overrun_reason=prefill_overrun_reason,
             host_load_blocks=None,
             host_load_bytes=None,
         )

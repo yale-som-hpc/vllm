@@ -11581,6 +11581,7 @@ def test_long_prefill_budget_validation():
             ),
             need_mamba_block_aligned_split=False,
             bulk_guard=None,
+            step_prefill_budget=None,
         )
         Scheduler._validate_prefill_chunk_alignment(fake)
 
