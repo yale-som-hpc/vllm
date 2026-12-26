@@ -173,8 +173,74 @@ class RequestStarted(KVCacheEvent):
         return hash((self.epoch, self.seq))
 
 
+class RequestProgress(KVCacheEvent):
+    """Cumulative raw service of one request attempt (SOM_PROGRESS_EVENTS=1).
+
+    No prices: `decode_w` is the sum over the attempt's scheduled decode steps of
+    1/sqrt(decode sequences in the step); `prefill_pairs` the sum over prefill
+    chunks of q*h + q(q+1)/2 with h the computed context before the chunk. Counters
+    are cumulative, so a lost snapshot is repaired by the next. `terminal` marks the
+    last snapshot of the attempt; `reason` says why (finished, length, aborted, ...).
+    `seq` rises by one per progress or summary event within an `epoch`.
+    """
+
+    rank: int
+    epoch: int
+    seq: int
+    request_id: str
+    decode_steps: int
+    decode_w: float
+    prefill_q: int
+    prefill_pairs: int
+    emitted: int
+    terminal: bool
+    reason: str | None = None
+
+    def __hash__(self) -> int:
+        return hash((self.epoch, self.seq, "progress"))
+
+
+class StepCostSummary(KVCacheEvent):
+    """Step features and GPU time summed over a window of steps, for monitoring a
+    price model's residual. `elapsed_ms` is None unless GPU step timing is on; with
+    it, only steps whose time arrived are counted. Same `seq` counter as
+    RequestProgress.
+    """
+
+    rank: int
+    epoch: int
+    seq: int
+    n_steps: int
+    elapsed_ms: float | None
+    prefill_steps: int
+    sum_ln_k: float
+    prefill_tokens: int
+    pairs: int
+    sqrt_n_decode: float
+    window_s: float
+    n_scheduled: int = 0
+    """Steps scheduled in the window; `n_steps` of them have features here."""
+    missing: int = 0
+    """Announced steps whose GPU time was dropped before it arrived."""
+    it_first: int | None = None
+    it_last: int | None = None
+    """Step-log iteration range of the timed steps."""
+    config: str | None = None
+    """Timed steps by "graph mode/speculation width", e.g. "PIECEWISE/8:12;NONE/8:3"."""
+
+    def __hash__(self) -> int:
+        return hash((self.epoch, self.seq, "summary"))
+
+
 class KVEventBatch(EventBatch):
-    events: list[BlockStored | BlockRemoved | AllBlocksCleared | RequestStarted]
+    events: list[
+        BlockStored
+        | BlockRemoved
+        | AllBlocksCleared
+        | RequestStarted
+        | RequestProgress
+        | StepCostSummary
+    ]
 
 
 class KVEventAggregator:

@@ -27,7 +27,9 @@ from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import (
     EventPublisherFactory,
     KVEventBatch,
+    RequestProgress,
     RequestStarted,
+    StepCostSummary,
 )
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -77,6 +79,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.som_progress import ProgressTracker
 from vllm.v1.core.sched.step_prefill_budget import (
     ContendedHold,
     StepPrefillPool,
@@ -118,6 +121,15 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+def _progress_reason(status: RequestStatus) -> str:
+    """Why a request attempt ended, for its terminal progress snapshot."""
+    if status == RequestStatus.FINISHED_ABORTED:
+        return "aborted"
+    if status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+        return "finished"
+    return status.name.removeprefix("FINISHED_").lower()
 
 
 class Scheduler(SchedulerInterface):
@@ -210,6 +222,15 @@ class Scheduler(SchedulerInterface):
             self.start_events = False
         self.start_events_epoch = time.time_ns()
         self.start_events_seq = 0
+        # SOM_PROGRESS_EVENTS=1: publish cumulative RequestProgress snapshots and
+        # StepCostSummary windows (core/sched/som_progress.py). Needs KV events;
+        # independent of the step log, which it only reads timings from.
+        self.progress: ProgressTracker | None = None
+        if os.environ.get("SOM_PROGRESS_EVENTS") == "1":
+            if self.enable_kv_cache_events:
+                self.progress = self._new_progress_tracker()
+            else:
+                logger.warning("SOM_PROGRESS_EVENTS=1 needs kv events enabled; ignored")
         # Pooling and diffusion models do not append a sampled token after
         # prefill, so they should not reserve one context slot while scheduling.
         self.num_sampled_tokens_per_step = (
@@ -2650,6 +2671,10 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
         )
+        if self.progress is not None:
+            self._track_progress(
+                scheduler_output, scheduled_new_reqs, scheduled_running_reqs
+            )
         if self.step_log is not None:
             num_running, num_waiting = self.get_request_counts()
             self.step_log.on_schedule(
@@ -2721,6 +2746,8 @@ class Scheduler(SchedulerInterface):
             self._update_after_schedule(scheduler_output)
         if self.start_events:
             self._publish_starts(scheduler_output)
+        if self.progress is not None:
+            self._publish_progress(self.progress.drain())
         if (
             self.skip_idle_steps
             and not total_num_scheduled_tokens
@@ -2728,6 +2755,63 @@ class Scheduler(SchedulerInterface):
         ):
             self._idle_step = scheduler_output
         return scheduler_output
+
+    def _new_progress_tracker(self) -> ProgressTracker:
+        timed = self.step_log is not None and self.step_log.gpu_timing
+        tracker = ProgressTracker(
+            rank=self.parallel_config.data_parallel_index,
+            epoch=self.start_events_epoch,
+            every=max(int(os.environ.get("SOM_PROGRESS_EVERY", "32")), 1),
+            summary_interval_s=float(os.environ.get("SOM_PROGRESS_SUMMARY_S", "10")),
+            timed=timed,
+            gateway_id=lambda engine_id: parse_request_id(engine_id)[0],
+        )
+        if timed:
+            assert self.step_log is not None
+            self.step_log.gpu_sink = tracker.on_elapsed
+        return tracker
+
+    def _track_progress(
+        self,
+        scheduler_output: SchedulerOutput,
+        new_requests: Iterable[Request],
+        running_requests: Iterable[Request],
+    ) -> None:
+        """Feed the progress tracker this step. Call where the step log does: after
+        the output is final and before computed tokens advance. Never raises."""
+        assert self.progress is not None
+        try:
+            tokens = scheduler_output.num_scheduled_tokens
+            if not tokens:
+                return
+            prefills: list[tuple[str, int, int]] = []
+            decodes: list[str] = []
+            for requests, is_new in ((new_requests, True), (running_requests, False)):
+                for request in requests:
+                    rid = request.request_id
+                    if is_new or request.is_prefill_chunk:
+                        prefills.append((rid, tokens[rid], request.num_computed_tokens))
+                    else:
+                        decodes.append(rid)
+            step_key = self.step_log.iteration if self.step_log is not None else None
+            self.progress.on_step(step_key, prefills, decodes)
+        except Exception:
+            logger.exception("progress tracking failed")
+
+    def _publish_progress(self, records: list[dict]) -> None:
+        """Publish tracker records as one batch. Never raises and never waits."""
+        if not records:
+            return
+        try:
+            events: list[RequestProgress | StepCostSummary] = []
+            for r in records:
+                kind = r.pop("kind")
+                events.append(
+                    RequestProgress(**r) if kind == "progress" else StepCostSummary(**r)
+                )
+            self.kv_event_publisher.publish(KVEventBatch(ts=time.time(), events=events))
+        except Exception:
+            logger.exception("progress event publish failed")
 
     def _publish_starts(self, scheduler_output: SchedulerOutput) -> None:
         """Announce the requests whose first nonempty compute this step committed. Never
@@ -3564,6 +3648,8 @@ class Scheduler(SchedulerInterface):
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
                 )
+                if self.progress is not None:
+                    self.progress.on_emitted(req_id, len(new_token_ids))
                 if (
                     not output_is_stale
                     and status_before_stop == RequestStatus.RUNNING
@@ -4499,6 +4585,14 @@ class Scheduler(SchedulerInterface):
 
         if self.step_log is not None:
             self.step_log.on_finish(request)
+        if self.progress is not None:
+            self._publish_progress(
+                [
+                    self.progress.terminal(
+                        request.request_id, _progress_reason(request.status)
+                    )
+                ]
+            )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)

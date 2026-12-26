@@ -32,6 +32,7 @@ decode. The exact prefill pair sum is sum(q*h) + (sum(q*q) + sum(q)) / 2.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -135,6 +136,11 @@ class StepLog:
         self.gpu_timing = gpu_step_timing_enabled()
         self.bypass_detail = os.environ.get(BYPASS_ENV) == "1"
         self._gpu_its: set[int] = set()  # step keys that got a keyed gpu row
+        # Called with (iteration, elapsed_ms, cg_mode, spec_k) for each keyed,
+        # non-dummy GPU timing.
+        self.gpu_sink: Callable[[int, float, str | None, int | None], None] | None = (
+            None
+        )
         self._gpu_rows = self._gpu_dummy = self._gpu_unkeyed = 0
         self._gpu_counters: dict[str, int] = {}  # the timer's latest cumulative counts
         self.preemptions = 0  # since the last scheduled step
@@ -347,6 +353,17 @@ class StepLog:
                     self._gpu_unkeyed += 1
                 else:
                     self._gpu_its.add(key[2])
+                    elapsed = _finite(record.elapsed_ms)
+                    if (
+                        self.gpu_sink is not None
+                        and elapsed is not None
+                        and key[0] == self.rank
+                        and key[1] == self.epoch
+                    ):
+                        with contextlib.suppress(Exception):
+                            self.gpu_sink(
+                                key[2], elapsed, record.cg_mode, record.spec_k
+                            )
                 row.update(
                     rank=self.rank if key is None else key[0],
                     epoch=self.epoch if key is None else key[1],
