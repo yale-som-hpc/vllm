@@ -137,6 +137,8 @@ class Chunk:
     on_disk: bool = False  # a copy is already on the disk tier (not built yet)
     pieces: tuple[int, ...] = ()  # every slot it frees; empty means just `id`
     stamp: int = 0  # recency stamp of its oldest piece (smaller = older)
+    # stamp of the chain's oldest block (pool_share off compares it); None: use stamp
+    chain_stamp: int | None = None
 
     @property
     def members(self) -> tuple[int, ...]:
@@ -145,7 +147,7 @@ class Chunk:
 
 @dataclass(frozen=True, slots=True)
 class Pick:
-    reason: str  # "batch_cap", "over_share", "lru" or (pool_share off) "global_lru"
+    reason: str  # "batch_cap", "over_share" or "lru"; pool_share off uses "global_lru" (select_victims)
     tenant: int
     batch_only: bool  # take only the tenant's batch-class chunks
 
@@ -166,7 +168,6 @@ def pick_tenant(
     requester: int,
     exhausted: Collection[tuple[int, bool]] = (),
     no_floor: Collection[int] = (),
-    share: bool = True,
     min_tenants: int = MIN_SHARE_TENANTS,
     weight: Mapping[int, float] | None = None,
 ) -> Pick | None:
@@ -186,9 +187,6 @@ def pick_tenant(
        not take from a tenant at or under its floor, so with no chunk of its own to give
        the answer is None and the caller stores less.
 
-    share=False (pool_share off): none of the above; the tenant whose oldest chunk is oldest
-    (reason "global_lru"), floors, batch cap and no_floor ignored.
-
     weight (pool_floor_mode p_return): tenant -> estimated chance it returns, 0..1, replacing
     `active`. N_active becomes the sum of the weights and a tenant's floor F x its weight, so
     the floor shrinks smoothly as a tenant idles; under one slot it is no floor at all.
@@ -201,11 +199,6 @@ def pick_tenant(
     def open_for(tenant: int, batch_only: bool) -> bool:
         return (tenant, batch_only) not in exhausted
 
-    if not share:
-        held = [t for t, n in used.items() if n > 0 and open_for(t, False)]
-        if not held:
-            return None
-        return Pick("global_lru", min(held, key=lambda t: oldest.get(t, 0)), False)
     if sum(batch_used.values()) > BATCH_CAP * capacity:
         held = [t for t, n in batch_used.items() if n > 0 and open_for(t, True)]
         if held:
@@ -329,6 +322,8 @@ def select_victims(
     cannot be met and not partial.
     Pure: it keeps its own copy of the counts as it goes.
     """
+    if not share:
+        return select_oldest(need, used, chunks_of, partial)
     used, batch_used, oldest = dict(used), dict(batch_used), dict(oldest)
     plans: dict[tuple[int, bool], deque[Chunk]] = {}
     exhausted: set[tuple[int, bool]] = set()
@@ -345,7 +340,6 @@ def select_victims(
             requester,
             exhausted,
             no_floor,
-            share,
             min_tenants,
             weight,
         )
@@ -361,14 +355,58 @@ def select_victims(
             exhausted.add(plan_key)
             continue
         chunk = plan.popleft()
-        if not share and plan:
-            oldest[pick.tenant] = plan[0].stamp  # the tenant's next chunk competes
         taken.update(chunk.members)
         chosen.append((pick.reason, chunk))
         freed += chunk.slots
         used[chunk.tenant] -= chunk.slots
         if chunk.cls == BATCH:
             batch_used[chunk.tenant] = batch_used.get(chunk.tenant, 0) - chunk.slots
+    return chosen if freed >= need or partial else None
+
+
+def select_oldest(
+    need: int,
+    used: Mapping[int, int],
+    chunks_of: Callable[[int, bool, set[int]], Iterable[Chunk]],
+    partial: bool = False,
+) -> list[tuple[str, Chunk]] | None:
+    """pool_share off: after every chunk, the next victim is the eligible chunk whose chain is
+    the oldest across all tenants (ties: lower tenant id). Only chunks that chunks_of yields are
+    candidates, so a pinned, protected or write-barred chain is skipped in favour of the next
+    older eligible one, whoever owns it; chains stay tail first. No floors, no batch cap, no
+    no_floor, no value order: whatever evict_value says, each tenant's chunks come in chain
+    order. A tenant's plan is refilled from chunks_of when used up (its window of chains is
+    finite), and the tenant drops out only when a refill is empty."""
+    used = dict(used)
+    plans: dict[int, deque[Chunk]] = {}
+    exhausted: set[int] = set()
+    taken: set[int] = set()
+    chosen: list[tuple[str, Chunk]] = []
+    freed = 0
+    while freed < need:
+        best: tuple[tuple[int, int], int] | None = None
+        for tenant, held in used.items():
+            if held <= 0 or tenant in exhausted:
+                continue
+            plan = plans.setdefault(tenant, deque())
+            while plan and not taken.isdisjoint(plan[0].members):
+                plan.popleft()
+            if not plan:
+                plan.extend(chunks_of(tenant, False, taken))
+            if not plan:
+                exhausted.add(tenant)
+                continue
+            head = plan[0]
+            age = head.stamp if head.chain_stamp is None else head.chain_stamp
+            if best is None or (age, tenant) < best[0]:
+                best = (age, tenant), tenant
+        if best is None:
+            break
+        chunk = plans[best[1]].popleft()
+        taken.update(chunk.members)
+        chosen.append(("global_lru", chunk))
+        freed += chunk.slots
+        used[chunk.tenant] -= chunk.slots
     return chosen if freed >= need or partial else None
 
 
@@ -1094,9 +1132,10 @@ class PoolIndex:
             return None
         return pieces
 
-    def _chunk(self, pieces: list[int]) -> Chunk:
+    def _chunk(self, pieces: list[int], chain_stamp: int | None = None) -> Chunk:
         first = min(pieces)
         return Chunk(
+            chain_stamp=chain_stamp,
             stamp=min(self.stamp[p] for p in pieces),
             id=first,
             tenant=self.tenant[first],
@@ -1172,7 +1211,7 @@ class PoolIndex:
                 if not done.isdisjoint(pieces):
                     continue  # the twin of a chunk just yielded
                 done.update(pieces)
-                chain_chunks.append(self._chunk(pieces))
+                chain_chunks.append(self._chunk(pieces, self.stamp[slot]))
             # limit is hard: a chain that does not fit is cut (tail first, as it would go anyway).
             chain_chunks = chain_chunks[: max(0, limit - total)]
             yield from chain_chunks
@@ -1228,7 +1267,7 @@ class PoolIndex:
         oldest = {t: self.stamp[next(iter(lru))] for t, lru in self.tenant_lru.items()}
 
         def chunks_of(tenant: int, batch_only: bool, taken: set[int]):
-            if self.evict_value:
+            if self.evict_value and self.pool_share:
                 return self._chunks_of(
                     tenant,
                     batch_only,
@@ -1277,7 +1316,7 @@ class PoolIndex:
             chunks_of,
             partial,
             self.no_floor,
-            by_value if self.evict_value else order_chunks,
+            by_value if self.evict_value and self.pool_share else order_chunks,
             self.pool_share,
             self.min_share_tenants,
             weight,
