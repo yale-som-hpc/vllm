@@ -969,7 +969,8 @@ REUSE_DRAIN_MAX = (
 REUSE_MIN_SUPPORT = (
     20  # independent chain observations a bucket needs before it can rank
 )
-REUSE_OPS = ("probe", "lease", "store")  # the op that saw an evicted key again
+# The op that saw an evicted key again. A probe is counted but is not a return (ReuseHistory.probe).
+REUSE_OPS = ("probe", "lease", "store")
 REUSE_HALVE_AT = 2000  # a bucket's counts are halved past this, so old behavior fades
 
 
@@ -1337,6 +1338,11 @@ class ReuseHistory:
         self.evicted: OrderedDict[bytes, tuple[int, int, float, int, object, float]] = (
             OrderedDict()
         )
+        # Keys of pending records a probe has seen: the record stays pending, so a probe is
+        # never a return. Counted once per record in slots[tenant, "probe"]; a record that
+        # expires with its key only probed adds to probe_only_expired.
+        self.probed: set[bytes] = set()
+        self.probe_only_expired = 0
         self.slots: Counter[tuple[int, str]] = Counter()  # (tenant, counter) -> n
         self.tokens: Counter[tuple[int, str]] = Counter()  # (tenant, op) -> tokens
         self.curve: dict[int, list[list[int]]] = {}  # tenant (-1: everyone) -> buckets
@@ -1361,6 +1367,7 @@ class ReuseHistory:
         curve, so an eviction of the previous arm is never billed to the next one. The
         cumulative counters stay (they are monotonic); epoch tells a reader a reset happened."""
         self.evicted.clear()
+        self.probed.clear()
         self.curve.clear()
         self.episodes.reset()
         self.support = [0] * len(self.support)
@@ -1422,6 +1429,7 @@ class ReuseHistory:
         if evictor != tenant:
             self.slots[tenant, "evicted_cross"] += 1
         self.evicted.pop(key, None)
+        self.probed.discard(key)
         self.evicted[key] = (tenant, evictor, now, self.bucket(idle), chain, idle)
         if chain is not None:
             self.episodes.evicted(tenant, chain, idle, now)
@@ -1440,6 +1448,9 @@ class ReuseHistory:
             if len(self.evicted) <= REUSE_REMEMBER and not expired:
                 return
             del self.evicted[oldest]
+            if oldest in self.probed:
+                self.probed.discard(oldest)
+                self.probe_only_expired += expired
             if expired:
                 self.expired_negatives += 1
                 self._count(owner, bucket, False, chain, idle)
@@ -1450,13 +1461,33 @@ class ReuseHistory:
                     owner, chain, at, min(now, at + REUSE_WINDOW_S) if expired else now
                 )
 
+    def probe(self, key: bytes) -> None:
+        """A speculative lookup missed on this key. If the ledger remembers its eviction, count
+        that once per record and leave the record pending: only a lease or a store (a request
+        that acts on the miss) is demand and a return."""
+        self.drain()
+        entry = self.evicted.get(key)
+        if entry is None or key in self.probed:
+            return
+        tenant, evictor, at, _, _, _ = entry
+        if self.clock() - at > REUSE_WINDOW_S:
+            return
+        self.probed.add(key)
+        self.slots[tenant, "probe"] += 1
+        if evictor != tenant:
+            self.slots[tenant, "probe_cross"] += 1
+        self.tokens[tenant, "probe"] += self.tokens_per_slot
+
     def miss(self, key: bytes, op: str) -> None:
         self.drain()
         entry = self.evicted.pop(key, None)
         if entry is None:
             return
         tenant, evictor, at, bucket, chain, idle = entry
+        probed = key in self.probed
+        self.probed.discard(key)
         if self.clock() - at > REUSE_WINDOW_S:
+            self.probe_only_expired += probed
             self._count(tenant, bucket, False, chain, idle)
             if chain is not None:
                 self.episodes.lost(tenant, chain, at, at + REUSE_WINDOW_S)
@@ -1520,6 +1551,7 @@ class ReuseHistory:
             oldest_age_s=0.0 if oldest is None else max(0.0, self.clock() - oldest[2]),
             capacity_drops=self.capacity_drops,
             expired_negatives=self.expired_negatives,
+            probe_only_expired=self.probe_only_expired,
             tenants=[
                 [
                     t,
@@ -2226,7 +2258,7 @@ class PoolIndex:
     def op_lookup(self, rank, key, touch=False):
         slot = self._best(key)
         if slot < 0:
-            self.reuse.miss(key, "probe")
+            self.reuse.probe(key)
             return [MISSING, -1, 0, -1]
         if touch and self.phase[slot] == READY:
             self._touch(slot)
