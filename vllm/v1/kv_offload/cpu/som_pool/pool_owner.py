@@ -1236,11 +1236,17 @@ class PoolIndex:
         current idle age (ReuseHistory.p_return: its own curve, smoothed toward the pooled
         one), 1 for a tenant touched within REUSE_MIN_AGE_S and for the requester. Where
         ReuseHistory has too little support for that age the tenant is judged by the window:
-        1 inside it, 0 outside."""
+        1 inside it, 0 outside.
+
+        Only tenants that hold slots or have current demand (touched within REUSE_MIN_AGE_S, or
+        the requester) are weighed: a tenant that holds nothing and is idle has no floor to
+        protect, and would otherwise shrink everyone's floor forever."""
         now = self.clock()
         weight: dict[int, float] = {}
         for tenant, seen in self.last_seen.items():
             idle = max(0.0, now - seen)
+            if idle > REUSE_MIN_AGE_S and self.used.get(tenant, 0) <= 0:
+                continue
             if idle <= REUSE_MIN_AGE_S:
                 p = 1.0
             else:
@@ -1710,6 +1716,8 @@ class PoolIndex:
         """
         if drop_ready:
             self.reuse.reset()
+            self.meter.advance()  # integrate the old arm's activity before forgetting it
+            self.last_seen.clear()  # owners of a previous arm must not shrink the next one's floor
         for slot in list(self.rank_pins[rank]):
             self._unpin_all(rank, slot)
         cleared = False
@@ -1765,12 +1773,19 @@ class PoolIndex:
 
     def op_meter(self, rank):
         """Cumulative per-tenant slot-seconds (see PoolMeter). Read-only; tenant numbers only."""
+        fairness = self.fairness()
         return dict(
             self.meter.export(),
             reuse=self.reuse.export(),
             evict_value=self.evict_value,
             pool_share=self.pool_share,
             pool_floor_mode=self.pool_floor_mode,
+            # `floor` / `tenants_active` above are the METER's: window-based, they define the
+            # excess counters. The floor eviction actually uses is eviction_floor (slots), from
+            # eviction_n_active tenants, and follows pool_floor_mode.
+            meter_floor_basis="window",
+            eviction_floor=fairness["pool_floor_slots"],
+            eviction_n_active=fairness["pool_n_active"],
             floor_p_return={
                 str(t): w for t, w in self.return_weights().items() if t != UNATTRIBUTED
             },
