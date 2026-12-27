@@ -1070,6 +1070,11 @@ class SurvivalEvidence:
         if state in STATES:
             self.begin(tenant, chain).state = state
 
+    def state_of(self, tenant: int, chain: object) -> str:
+        """The state of the chain's open episode; DEFAULT_STATE for a chain not at risk."""
+        episode = self.open.get(tenant, {}).get(chain)
+        return DEFAULT_STATE if episode is None else episode.state
+
     def retag(self, tenant: int, chain: object, state: str) -> bool:
         """set_state for a chain that is at risk already; one that is not stays untouched (a
         state update must not open an episode for blocks the pool does not hold)."""
@@ -2055,15 +2060,20 @@ class PoolIndex:
         conv: int,
     ) -> list[tuple[str, int]] | None:
         now = self.clock()
-        curves: dict[int, Callable[[float], float]] = {}
+        curves: dict[tuple[int, str], Callable[[float], float]] = {}
 
         def chain_p(tenant: int, chunks: list[Chunk]) -> float:
-            if tenant not in curves:
-                curves[tenant] = self.reuse.p_smooth(
-                    tenant, self.state_curves, self.smooth
+            # The episode key of a chain without a conversation tag is its slot's (~slot).
+            first = chunks[0]
+            state = self.reuse.episodes.state_of(
+                tenant, (tenant, first.chain or ~first.id)
+            )
+            if (tenant, state) not in curves:
+                curves[tenant, state] = self.reuse.p_smooth(
+                    tenant, self.state_curves, self.smooth, state
                 )
             age = min(now - max(self.used_at[s] for s in c.members) for c in chunks)
-            return curves[tenant](max(0.0, age))
+            return curves[tenant, state](max(0.0, age))
 
         tokens = float(self.chunk_tokens or 1)
         started = time.perf_counter()
