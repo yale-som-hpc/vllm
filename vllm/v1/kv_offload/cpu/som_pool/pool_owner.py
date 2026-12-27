@@ -79,6 +79,7 @@ PIN_CAP_MIN_SLOTS = 64
 HOLDER_SHARE = (
     0.5  # of a tenant's share of the lease cap that the gateway's holds may use
 )
+FLOOR_MODES = ("window", "p_return")
 HOLDER_OPS = ("lease_many", "unlease", "set_no_floor", "set_policy")
 NO_WRITE = -2  # below every end token, -1 (unknown) included
 PIN_REFUSED = (
@@ -135,6 +136,7 @@ class Chunk:
     slots: int  # slots freed by evicting it
     on_disk: bool = False  # a copy is already on the disk tier (not built yet)
     pieces: tuple[int, ...] = ()  # every slot it frees; empty means just `id`
+    stamp: int = 0  # recency stamp of its oldest piece (smaller = older)
 
     @property
     def members(self) -> tuple[int, ...]:
@@ -143,14 +145,16 @@ class Chunk:
 
 @dataclass(frozen=True, slots=True)
 class Pick:
-    reason: str  # "batch_cap", "over_share" or "lru"
+    reason: str  # "batch_cap", "over_share", "lru" or (pool_share off) "global_lru"
     tenant: int
     batch_only: bool  # take only the tenant's batch-class chunks
 
 
-def share_floor(capacity: int, n_active: int) -> int:
+def share_floor(
+    capacity: int, n_active: int, min_tenants: int = MIN_SHARE_TENANTS
+) -> int:
     """F = C / max(N_active, 4): what an active tenant keeps whatever others do."""
-    return max(1, capacity // max(n_active, MIN_SHARE_TENANTS))
+    return max(1, capacity // max(n_active, min_tenants))
 
 
 def pick_tenant(
@@ -162,6 +166,9 @@ def pick_tenant(
     requester: int,
     exhausted: Collection[tuple[int, bool]] = (),
     no_floor: Collection[int] = (),
+    share: bool = True,
+    min_tenants: int = MIN_SHARE_TENANTS,
+    weight: Mapping[int, float] | None = None,
 ) -> Pick | None:
     """Whose chunk to evict next.
 
@@ -178,12 +185,27 @@ def pick_tenant(
     3. Nobody is above a floor: the requester's own oldest chunk. Nothing else: it must
        not take from a tenant at or under its floor, so with no chunk of its own to give
        the answer is None and the caller stores less.
+
+    share=False (pool_share off): none of the above; the tenant whose oldest chunk is oldest
+    (reason "global_lru"), floors, batch cap and no_floor ignored.
+
+    weight (pool_floor_mode p_return): tenant -> estimated chance it returns, 0..1, replacing
+    `active`. N_active becomes the sum of the weights and a tenant's floor F x its weight, so
+    the floor shrinks smoothly as a tenant idles; under one slot it is no floor at all.
     """
-    floor = share_floor(capacity, len(active))
+    if weight is None:
+        floor = share_floor(capacity, len(active), min_tenants)
+    else:
+        floor = max(1.0, capacity / max(sum(weight.values()), min_tenants))
 
     def open_for(tenant: int, batch_only: bool) -> bool:
         return (tenant, batch_only) not in exhausted
 
+    if not share:
+        held = [t for t, n in used.items() if n > 0 and open_for(t, False)]
+        if not held:
+            return None
+        return Pick("global_lru", min(held, key=lambda t: oldest.get(t, 0)), False)
     if sum(batch_used.values()) > BATCH_CAP * capacity:
         held = [t for t, n in batch_used.items() if n > 0 and open_for(t, True)]
         if held:
@@ -197,6 +219,11 @@ def pick_tenant(
         return None
 
     def over(tenant: int) -> float:
+        if weight is not None:
+            own = floor * weight.get(tenant, 0.0)
+            if tenant in no_floor or own < 1:
+                return float("inf")
+            return used[tenant] / own
         if tenant in no_floor or tenant not in active:
             return float("inf")
         return used[tenant] / floor
@@ -289,6 +316,9 @@ def select_victims(
     partial: bool = False,
     no_floor: Collection[int] = (),
     order: Callable[[Iterable[Chunk]], list[Chunk]] = order_chunks,
+    share: bool = True,
+    min_tenants: int = MIN_SHARE_TENANTS,
+    weight: Mapping[int, float] | None = None,
 ) -> list[tuple[str, Chunk]] | None:
     """Chunks to evict, with the rule that chose each, until at least `need` slots are freed.
     `order` ranks the chosen tenant's chunks (order_chunks, or the evict_value order).
@@ -299,7 +329,7 @@ def select_victims(
     cannot be met and not partial.
     Pure: it keeps its own copy of the counts as it goes.
     """
-    used, batch_used = dict(used), dict(batch_used)
+    used, batch_used, oldest = dict(used), dict(batch_used), dict(oldest)
     plans: dict[tuple[int, bool], deque[Chunk]] = {}
     exhausted: set[tuple[int, bool]] = set()
     taken: set[int] = set()
@@ -307,7 +337,17 @@ def select_victims(
     freed = 0
     while freed < need:
         pick = pick_tenant(
-            used, batch_used, oldest, capacity, active, requester, exhausted, no_floor
+            used,
+            batch_used,
+            oldest,
+            capacity,
+            active,
+            requester,
+            exhausted,
+            no_floor,
+            share,
+            min_tenants,
+            weight,
         )
         if pick is None:
             break
@@ -321,6 +361,8 @@ def select_victims(
             exhausted.add(plan_key)
             continue
         chunk = plan.popleft()
+        if not share and plan:
+            oldest[pick.tenant] = plan[0].stamp  # the tenant's next chunk competes
         taken.update(chunk.members)
         chosen.append((pick.reason, chunk))
         freed += chunk.slots
@@ -427,20 +469,19 @@ class PoolMeter:
         self.held_area += (len(index.lru) + index.nwriting) * (t1 - t0)
         self.quarantined_s += index.n_quarantined * (t1 - t0)
         self.dead_s += index.n_dead * (t1 - t0)
+        window = index.active_window_s
         expiries = sorted(
             {
-                seen + ACTIVE_WINDOW_S
+                seen + window
                 for seen in index.last_seen.values()
-                if t0 < seen + ACTIVE_WINDOW_S < t1
+                if t0 < seen + window < t1
             }
         )
         a = t0
         for b in (*expiries, t1):
             # Active throughout (a, b): last seen within the window of the segment's end.
-            active = {
-                t for t, seen in index.last_seen.items() if seen + ACTIVE_WINDOW_S >= b
-            }
-            floor = share_floor(index.slots, len(active))
+            active = {t for t, seen in index.last_seen.items() if seen + window >= b}
+            floor = share_floor(index.slots, len(active), index.min_share_tenants)
             over = {
                 t: n - floor
                 for t, n in used.items()
@@ -478,7 +519,7 @@ class PoolMeter:
             t=self.t,
             width=index.width,
             capacity=index.slots,
-            floor=share_floor(index.slots, len(active)),
+            floor=share_floor(index.slots, len(active), index.min_share_tenants),
             tenants_active=len(active),
             held_slot_seconds=self.held_area,
             quarantined_slots=index.n_quarantined,
@@ -818,9 +859,29 @@ class PoolIndex:
         )
         # Live policy (op_set_policy, from the gateway). Off keeps plain oldest-first order.
         self.evict_value = False
+        self.pool_share = True  # off: plain oldest-first across tenants
+        self.pool_floor_mode = "window"
+        self._active_window_s: float | None = None  # None: module ACTIVE_WINDOW_S
+        self._min_share_tenants: int | None = None  # None: module MIN_SHARE_TENANTS
+        # Tenants inside the active window at the last victim choice (the victim-active metric).
+        self._floor_active: set[int] = set()
         self.value_scored = 0  # victim plans ranked by value
         self.value_reordered = (
             0  # of those, plans whose order differs from plain LRU order
+        )
+
+    @property
+    def active_window_s(self) -> float:
+        return (
+            ACTIVE_WINDOW_S if self._active_window_s is None else self._active_window_s
+        )
+
+    @property
+    def min_share_tenants(self) -> int:
+        return (
+            MIN_SHARE_TENANTS
+            if self._min_share_tenants is None
+            else self._min_share_tenants
         )
 
     # --- primitives ---
@@ -1036,6 +1097,7 @@ class PoolIndex:
     def _chunk(self, pieces: list[int]) -> Chunk:
         first = min(pieces)
         return Chunk(
+            stamp=min(self.stamp[p] for p in pieces),
             id=first,
             tenant=self.tenant[first],
             cls=self.cls[first],
@@ -1122,11 +1184,34 @@ class PoolIndex:
     def _active(self, requester: int | None = None) -> set[int]:
         now = self.clock()
         active = {
-            t for t, seen in self.last_seen.items() if now - seen <= ACTIVE_WINDOW_S
+            t
+            for t, seen in self.last_seen.items()
+            if now - seen <= self.active_window_s
         }
         if requester is not None:
             active.add(requester)
         return active
+
+    def return_weights(self, requester: int | None = None) -> dict[int, float]:
+        """pool_floor_mode p_return: each seen tenant's estimated chance of returning at its
+        current idle age (ReuseHistory.p_return: its own curve, smoothed toward the pooled
+        one), 1 for a tenant touched within REUSE_MIN_AGE_S and for the requester. Where
+        ReuseHistory has too little support for that age the tenant is judged by the window:
+        1 inside it, 0 outside."""
+        now = self.clock()
+        weight: dict[int, float] = {}
+        for tenant, seen in self.last_seen.items():
+            idle = max(0.0, now - seen)
+            if idle <= REUSE_MIN_AGE_S:
+                p = 1.0
+            else:
+                p = self.reuse.p_return(tenant)(idle)
+                if p is None:
+                    p = 1.0 if idle <= self.active_window_s else 0.0
+            weight[tenant] = min(1.0, max(0.0, p))
+        if requester is not None:
+            weight[requester] = 1.0
+        return weight
 
     def _victims(
         self,
@@ -1175,18 +1260,27 @@ class PoolIndex:
                 self.value_reordered += 1
             return ordered
 
+        self._floor_active = self._active(requester)
+        weight = (
+            self.return_weights(requester)
+            if self.pool_floor_mode == "p_return"
+            else None
+        )
         chosen = select_victims(
             n,
             self.used,
             self.batch_used,
             {t: oldest.get(t, 0) for t in self.used},
             self.slots,
-            self._active(requester),
+            self._floor_active,
             requester,
             chunks_of,
             partial,
             self.no_floor,
             by_value if self.evict_value else order_chunks,
+            self.pool_share,
+            self.min_share_tenants,
+            weight,
         )
         if chosen is None:
             return None
@@ -1208,6 +1302,12 @@ class PoolIndex:
             else self.evict_age_s + EVICT_AGE_ALPHA * (age - self.evict_age_s)
         )
         self.counts["evict_" + reason] += 1
+        # Active: inside the active window, the same definition under both floor modes.
+        self.counts[
+            "evict_victim_active"
+            if self.tenant[slot] in self._floor_active
+            else "evict_victim_inactive"
+        ] += 1
         self.reuse.evict(
             self.key[slot],
             self.tenant[slot],
@@ -1533,11 +1633,34 @@ class PoolIndex:
         self.no_floor = {t for t in tenants if type(t) is int and 0 < t < TENANT_MAX}
 
     def op_set_policy(self, rank, policy):
-        """The gateway's live knobs for the pool: {"evict_value": bool}. Unknown names and
-        wrong types are ignored; returns what is in force."""
-        if isinstance(policy, dict) and type(policy.get("evict_value")) is bool:
+        """The gateway's live knobs for the pool: evict_value (bool), pool_share (bool; off is
+        plain oldest-first across tenants), pool_active_window_s (30..86400), pool_min_share_tenants
+        (1..64) and pool_floor_mode (window | p_return). Unknown names, wrong types and
+        out-of-range values are ignored; returns what is in force."""
+        if isinstance(policy, dict):
+            self._apply_policy(policy)
+        return dict(
+            evict_value=self.evict_value,
+            pool_share=self.pool_share,
+            pool_active_window_s=self.active_window_s,
+            pool_min_share_tenants=self.min_share_tenants,
+            pool_floor_mode=self.pool_floor_mode,
+        )
+
+    def _apply_policy(self, policy: dict) -> None:
+        self.meter.advance()  # integrate with the old window and floor first
+        if type(policy.get("evict_value")) is bool:
             self.evict_value = policy["evict_value"]
-        return dict(evict_value=self.evict_value)
+        if type(policy.get("pool_share")) is bool:
+            self.pool_share = policy["pool_share"]
+        window = policy.get("pool_active_window_s")
+        if type(window) in (int, float) and 30 <= window <= 86400:  # NaN fails
+            self._active_window_s = float(window)
+        tenants = policy.get("pool_min_share_tenants")
+        if type(tenants) is int and 1 <= tenants <= 64:
+            self._min_share_tenants = tenants
+        if policy.get("pool_floor_mode") in FLOOR_MODES:
+            self.pool_floor_mode = policy["pool_floor_mode"]
 
     def op_reset(self, rank, drop_ready):
         """Forget what this rank holds: pins, reservations, unpublished writes.
@@ -1607,6 +1730,11 @@ class PoolIndex:
             self.meter.export(),
             reuse=self.reuse.export(),
             evict_value=self.evict_value,
+            pool_share=self.pool_share,
+            pool_floor_mode=self.pool_floor_mode,
+            floor_p_return={
+                str(t): w for t, w in self.return_weights().items() if t != UNATTRIBUTED
+            },
             evict_value_scored=self.value_scored,
             evict_value_reordered=self.value_reordered,
         )
@@ -1669,13 +1797,19 @@ class PoolIndex:
     def fairness(self) -> dict[str, int]:
         """Who holds what, without naming anyone: counts of tenants, not tenants."""
         active = self._active()
-        floor = share_floor(self.slots, len(active))
+        floor = share_floor(self.slots, len(active), self.min_share_tenants)
+        n_eff, floor_eff = float(len(active)), float(floor)
+        if self.pool_floor_mode == "p_return":  # the floor eviction is using
+            n_eff = sum(self.return_weights().values())
+            floor_eff = max(1.0, self.slots / max(n_eff, self.min_share_tenants))
         held = [self.used[t] for t in active if t in self.used]
         return dict(
             tenants=len(self.used),
             tenants_active=len(active),
             tenants_over_share=sum(1 for n in held if n > floor),
             share_floor_slots=floor,
+            pool_n_active=n_eff,
+            pool_floor_slots=floor_eff,
             max_tenant_slots=max(self.used.values(), default=0),
             max_tenant_pinned_slots=max(self.tenant_pinned.values(), default=0),
             leased_slots=self.nleased,
