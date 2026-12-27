@@ -81,7 +81,7 @@ HOLDER_SHARE = (
     0.5  # of a tenant's share of the lease cap that the gateway's holds may use
 )
 FLOOR_MODES = ("window", "p_return", "smooth")
-HOLDER_OPS = ("lease_many", "unlease", "set_no_floor", "set_policy")
+HOLDER_OPS = ("lease_many", "unlease", "set_no_floor", "set_policy", "set_state")
 NO_WRITE = -2  # below every end token, -1 (unknown) included
 PIN_REFUSED = (
     -2
@@ -433,9 +433,11 @@ def fair_R_from_k(k: float, clip: float) -> float:
     return math.exp(k * clip * math.tanh(1.0 / clip))
 
 
-# Chain state labels the gateway could attach to a chain (see ReuseHistory.set_state). The pool
-# protocol carries none today (the owner triple is [tenant, class, conversation tag]), so every
-# chain is DEFAULT_STATE; pool_return_curve can already hold one prior curve per state.
+# Chain state labels the gateway attaches to a chain (see ReuseHistory.set_state): the optional
+# fourth element of the owner, [tenant, class, conversation tag, state] with state an index into
+# STATES, and the holder op set_state at a response's end. An owner of three elements carries no
+# state: the chain keeps the one it has (DEFAULT_STATE when new). pool_return_curve holds one
+# prior curve per state.
 STATES = ("tool_pending", "interactive", "length", "aborted", "batch")
 DEFAULT_STATE = "interactive"
 
@@ -1067,6 +1069,15 @@ class SurvivalEvidence:
     def set_state(self, tenant: int, chain: object, state: str) -> None:
         if state in STATES:
             self.begin(tenant, chain).state = state
+
+    def retag(self, tenant: int, chain: object, state: str) -> bool:
+        """set_state for a chain that is at risk already; one that is not stays untouched (a
+        state update must not open an episode for blocks the pool does not hold)."""
+        episode = self.open.get(tenant, {}).get(chain)
+        if episode is None or state not in STATES:
+            return False
+        episode.state = state
+        return True
 
     def demand(self, tenant: int, chain: object) -> None:
         """A request asked for this chain (a hit, or a miss on a key the ledger remembers). The
@@ -2231,7 +2242,7 @@ class PoolIndex:
         long, so they have no such exemption and also a cap of their own. A refused READY key
         comes back MISSING with PIN_REFUSED as its writer.
         """
-        tenant = self._owner(owner)[0]
+        tenant, _, conv, state = self._owner_state(owner)
         self.meter.advance()
         self.last_seen[tenant] = self.clock()
         slots = [self._best(key) for key in keys]
@@ -2258,6 +2269,8 @@ class PoolIndex:
                 replies.append(
                     [self.phase[slot], slot, self.gen[slot], self.writer[slot]]
                 )
+        if state is not None and conv:  # after the touches: they may have restarted the episode
+            self.reuse.episodes.retag(tenant, (tenant, conv), state)
         return replies
 
     def _lease_admitted(self, tenant: int, new: int, held: int | None = None) -> bool:
@@ -2327,20 +2340,35 @@ class PoolIndex:
             self._unpin(rank, slot)
 
     def _owner(self, owner) -> tuple[int, int, int]:
-        """(tenant, class, conversation tag) from a request's owner triple; anything
-        malformed is the shared unattributed tenant, never an error."""
+        """(tenant, class, conversation tag) from a request's owner, [tenant, class, tag] or
+        [tenant, class, tag, state]; anything malformed is the shared unattributed tenant, never
+        an error."""
+        return self._owner_state(owner)[:3]
+
+    def _owner_state(self, owner) -> tuple[int, int, int, str | None]:
+        """_owner plus the chain state the optional fourth element names (None: no state sent)."""
         try:
-            tenant, cls, conv = owner
-            if (
-                all(type(v) is int for v in (tenant, cls, conv))
-                and 0 <= tenant < TENANT_MAX
-                and 0 <= cls <= BATCH
-                and 0 <= conv < 1 << 63
-            ):
-                return tenant, cls, conv
+            if len(owner) in (3, 4):
+                tenant, cls, conv, *rest = owner
+                if (
+                    all(type(v) is int for v in (tenant, cls, conv, *rest))
+                    and 0 <= tenant < TENANT_MAX
+                    and 0 <= cls <= BATCH
+                    and 0 <= conv < 1 << 63
+                    and all(0 <= v < len(STATES) for v in rest)
+                ):
+                    return tenant, cls, conv, STATES[rest[0]] if rest else None
         except (TypeError, ValueError):
             pass
-        return UNATTRIBUTED, INTERACTIVE, 0
+        return UNATTRIBUTED, INTERACTIVE, 0, None
+
+    def op_set_state(self, rank, tenant, conv, state):
+        """The gateway's word on how a conversation's last response ended: state is an index into
+        STATES. Applies to the chain's open episode only; returns whether one was open."""
+        tenant, _, conv, name = self._owner_state([tenant, INTERACTIVE, conv, state])
+        if not conv or name is None:
+            return False
+        return self.reuse.episodes.retag(tenant, (tenant, conv), name)
 
     def op_alloc(self, rank, keys, reserved, protected, owner=None, positions=None):
         """A WRITING slot per key, invisible to lookup. Returns [slots, gens, evicted keys].
@@ -2354,7 +2382,7 @@ class PoolIndex:
         """
         if not all(0 < len(key) <= KEY_MAX for key in keys):
             raise ValueError("bad pool key")
-        tenant, cls, conv = self._owner(owner)
+        tenant, cls, conv, state = self._owner_state(owner)
         self.meter.advance()
         self.last_seen[tenant] = self.clock()
         keep = set(protected) | set(keys)
@@ -2378,7 +2406,10 @@ class PoolIndex:
             else:
                 break
             self.reuse.stored(key)
-            self.reuse.episodes.begin(tenant, (tenant, conv or ~slot))
+            chain = (tenant, conv or ~slot)
+            self.reuse.episodes.begin(tenant, chain)
+            if state is not None:
+                self.reuse.episodes.set_state(tenant, chain, state)
             self.phase[slot], self.pins[slot], self.writer[slot] = WRITING, 0, rank
             self.gen[slot] += 1
             self.tenant[slot], self.cls[slot], self.conv[slot] = tenant, cls, conv
