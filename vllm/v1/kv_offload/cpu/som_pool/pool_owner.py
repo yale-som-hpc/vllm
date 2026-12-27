@@ -1,6 +1,6 @@
 """Index owner of the node-wide primary KV tier (SOM_SHARED_PRIMARY=1).
 
-One process, started by the deployment's job script before the engines, owns the block index of the
+One process, started by run.sbatch before the engines, owns the block index of the
 shared region: key -> slot, a global LRU, per-rank pins, the free list. Both engines'
 schedulers talk to it over a Unix socket, one batched request per scheduler step phase.
 Nothing else mutates the index, so a dying engine cannot leave it half-updated, and
@@ -423,31 +423,66 @@ DEFAULT_RETURN_CURVE = dict(
 # GPU-ms to recompute: price_default.json gpu_ms.prefill_tokens per token and gpu_ms.pairs per
 # (token, earlier token) pair, read from there when that file sits beside this one.
 DEFAULT_RECOMPUTE_COST = dict(token_ms=0.021342, pair_ms=3.648e-8)
+def fair_k_from_R(R: float, clip: float) -> float:
+    """fair_k that makes a tenant holding 2F (F its floor, large) worth 1/R of one holding F:
+    the log factor k clip tanh(x / clip) moves by k clip tanh(1 / clip) between x = 0 and x = -1."""
+    return math.log(R) / (clip * math.tanh(1.0 / clip))
+
+
+def fair_R_from_k(k: float, clip: float) -> float:
+    return math.exp(k * clip * math.tanh(1.0 / clip))
+
+
+# Chain state labels the gateway could attach to a chain (see ReuseHistory.set_state). The pool
+# protocol carries none today (the owner triple is [tenant, class, conversation tag]), so every
+# chain is DEFAULT_STATE; pool_return_curve can already hold one prior curve per state.
+STATES = ("tool_pending", "interactive", "length", "aborted", "batch")
+DEFAULT_STATE = "interactive"
+
 SMOOTH_DEFAULTS = dict(
-    fair_k=4.0,  # strength of the below-floor protection (exp(k x), x the soft-clipped shortfall)
+    # PROVISIONAL (a guess, not fitted): the value ratio that compensates a tenant for holding 2F
+    # instead of F. fair_k is derived from it and the clip; a live fair_k alone (compatibility)
+    # sets k directly and derives R, and R wins when both are given.
+    fair_R=8.0,
+    fair_k=fair_k_from_R(8.0, 6.0),  # strength of the below-floor protection (exp(k x))
     fair_clip=6.0,  # x is clip * tanh(x / clip): protection saturates, it never steps
     batch_k=1.0,  # a batch chunk's value is scaled by exp(-batch_k * batch_slots / (BATCH_CAP C))
     bandwidth_log=0.6,  # kernel width, in ln(age), of the evidence around an idle age
-    pseudo_pool=8.0,  # observations the fitted prior is worth against the pooled evidence
-    pseudo_tenant=4.0,  # observations the pooled estimate is worth against a tenant's own
+    pseudo_pool=8.0,  # chains' worth of at-risk time the prior is worth against the pooled evidence
+    pseudo_tenant=4.0,  # the same for the pooled estimate against a tenant's own
+    learn=True,  # false: prior-only (evidence is still gathered and reported, not used)
+    refresh_s=1.0,  # evidence tables are rebuilt at most this often (0: on every read)
 )
 EVICT_REASON_COUNTS = tuple(
     "evict_" + r
     for r in ("batch_cap", "over_share", "under_share", "lru", "global_lru")
 )
 SMOOTH_RANGES = dict(
+    fair_R=(1.0, 1e12),
     fair_k=(0.0, 50.0),
     fair_clip=(0.5, 50.0),
     batch_k=(0.0, 50.0),
     bandwidth_log=(0.05, 5.0),
     pseudo_pool=(0.0, 1e4),
     pseudo_tenant=(0.0, 1e4),
+    refresh_s=(0.0, 3600.0),
 )
 EVIDENCE_LO_LN, EVIDENCE_HI_LN, EVIDENCE_STEP_LN = 0.0, math.log(86400.0), 0.25
 EVIDENCE_BINS = int((EVIDENCE_HI_LN - EVIDENCE_LO_LN) / EVIDENCE_STEP_LN) + 1
+# Bin j covers idle ages [LO[j], HI[j]): the ln-age grid points are the bin centres; the first bin
+# starts at 0 and the last one has no end (its prior increment is taken to the grid's next edge).
+EVIDENCE_LO = [0.0] + [
+    math.exp(EVIDENCE_LO_LN + (j - 0.5) * EVIDENCE_STEP_LN)
+    for j in range(1, EVIDENCE_BINS)
+]
+EVIDENCE_HI = EVIDENCE_LO[1:] + [math.inf]
+EVIDENCE_HI_PRIOR = EVIDENCE_LO[1:] + [
+    math.exp(EVIDENCE_LO_LN + (EVIDENCE_BINS - 0.5) * EVIDENCE_STEP_LN)
+]
 EVIDENCE_FADE_OBS = (
-    4000.0  # a count's weight halves-ish after this many newer observations
+    4000.0  # a count's weight halves-ish after this many newer closed episodes
 )
+SELECT_CPU_SAMPLES = 1024  # pool selection times kept for the p99
 
 
 def _finite(v, lo: float, hi: float) -> bool:
@@ -521,6 +556,30 @@ class ReturnCurve:
         if s0 < 1e-300:
             return 0.0
         return min(1.0, max(0.0, (s0 - self.survival(age + self.horizon_s)) / s0))
+
+
+    def grid(self) -> "PriorGrid":
+        """The prior on the evidence grid, built once (a curve never changes after parse)."""
+        grid = getattr(self, "_grid", None)
+        if grid is None:
+            grid = self._grid = PriorGrid(self)
+        return grid
+
+
+def ln_survival(curve: ReturnCurve, age: float) -> float:
+    return math.log(max(curve.survival(age), 1e-300))
+
+
+class PriorGrid:
+    """What the return curve says per evidence bin: ln S at the bin start, the hazard it
+    integrates over the bin (h0 = ln S(lo) - ln S(hi)), the bin's width, and h0 / width."""
+
+    def __init__(self, curve: ReturnCurve):
+        self.ln_s_lo = [ln_survival(curve, lo) for lo in EVIDENCE_LO]
+        ln_s_hi = [ln_survival(curve, hi) for hi in EVIDENCE_HI_PRIOR]
+        self.h0 = [max(0.0, a - b) for a, b in zip(self.ln_s_lo, ln_s_hi)]
+        self.width = [hi - lo for lo, hi in zip(EVIDENCE_LO, EVIDENCE_HI_PRIOR)]
+        self.rate = [h / w for h, w in zip(self.h0, self.width)]
 
 
 def load_return_curve(path: str | None) -> ReturnCurve:
@@ -707,6 +766,11 @@ def select_victims_smooth(
             batch_slots -= chunk.slots
         push(tenant, chain)
     return chosen if freed >= need or partial else None
+
+
+def percentile(samples: Iterable[float], q: float) -> float:
+    ordered = sorted(samples)
+    return ordered[min(len(ordered) - 1, int(q * len(ordered)))] if ordered else 0.0
 
 
 METER_BINS_S = tuple(
@@ -907,6 +971,329 @@ REUSE_OPS = ("probe", "lease", "store")  # the op that saw an evicted key again
 REUSE_HALVE_AT = 2000  # a bucket's counts are halved past this, so old behavior fades
 
 
+def evidence_bin(age: float) -> int:
+    x = (math.log(max(age, 1.0)) - EVIDENCE_LO_LN) / EVIDENCE_STEP_LN
+    return min(EVIDENCE_BINS - 1, max(0, round(x)))
+
+
+class Episode:
+    """One chain's stretch at risk: from its last demand until the next one (or censoring)."""
+
+    __slots__ = ("start", "state", "evicted_at")
+
+    def __init__(self, start: float, state: str):
+        self.start, self.state = start, state
+        self.evicted_at: float | None = None  # when its latest key went to the ghost ledger
+
+
+class SurvivalEvidence:
+    """Return evidence as survival data on independent at-risk episodes.
+
+    One episode per (tenant, chain), from the chain's last demand to its next demand, whether the
+    chain is resident or evicted (the ghost ledger keeps hashes of evicted keys, so a later demand
+    is still seen). Per ln-age bin: events d (the episode ended in a demand there) and exposure E
+    (seconds at risk in that bin). An episode that ends otherwise (pool reset, the ledger forgot
+    the chain, trace end) is censored: its exposure counts and it never counts as a non-return.
+    Resident survivors count too: an open episode contributes its exposure so far whenever the
+    tables are rebuilt. Many slot hits of one request are one demand.
+
+    The posterior is a hazard multiplier rho(a) on the fitted prior's hazard, per bin:
+
+        pooled(a) = sum_i K(a, i) (d_i + m_pool h0_i) / sum_i K(a, i) (E0_i + m_pool h0_i)
+        own(a)    = sum_i K(a, i) (d_i + m_ten rho_pool_i h0_i) / sum_i K(a, i) (E0_i + m_ten h0_i)
+
+    with h0_i the prior's integrated hazard over bin i, E0_i the events the prior expects from the
+    exposure (exposure times the prior's hazard rate), K a Gaussian kernel in ln age. A pseudo
+    count of m chains is m h0_i events over m width_i seconds: the prior's own rate. rho = 1 with
+    no evidence, and the pooled estimate leaves the tenant's own evidence out of its own prior.
+    P(return within H | a) = 1 - exp(-(L(a + H) - L(a))) with L the cumulative of rho times the
+    prior hazard, so it is the prior exactly when rho = 1 and continuous in a. A zero denominator
+    (no evidence and no pseudo count) falls back to rho = 1. Counts fade by the number of closed
+    episodes (EVIDENCE_FADE_OBS), exposure included."""
+
+    def __init__(self, clock: Callable[[], float]):
+        self.clock = clock
+        self.open: dict[int, dict[object, Episode]] = {}
+        self.events: dict[int, list[float]] = {}  # tenant -> faded events per bin
+        self.exposure: dict[int, dict[str, list[float]]] = {}  # tenant -> state -> seconds
+        self._inc = 1.0
+        # Cumulative raw telemetry per tenant, never faded and kept across resets.
+        self.stats: dict[int, dict[str, float]] = {}
+        self.tables_built_at: float | None = None
+        self._tables_key: object = None
+        self._rho: dict[int, list[float]] = {}
+        self._rho_all: list[float] | None = None
+        self._p_cache: dict[tuple, Callable[[float], float]] = {}
+        self._kernels: dict[float, list[list[tuple[int, float]]]] = {}
+        self.rebuild_ms: deque[float] = deque(maxlen=SELECT_CPU_SAMPLES)
+        self.rebuilds = 0
+
+    def _stat(self, tenant: int) -> dict[str, float]:
+        stat = self.stats.get(tenant)
+        if stat is None:
+            stat = self.stats[tenant] = dict.fromkeys(
+                ("opened", "events", "censored", "matured_negatives", "exposure_s"), 0.0
+            )
+        return stat
+
+    def reset(self) -> None:
+        """A cache reset: every open episode is censored (counted, no evidence kept) and the
+        learned evidence is gone with the cache it described."""
+        for tenant, episodes in self.open.items():
+            self._stat(tenant)["censored"] += len(episodes)
+        self.open.clear()
+        self.events.clear()
+        self.exposure.clear()
+        self._inc = 1.0
+        self._invalidate()
+
+    def _invalidate(self) -> None:
+        self._tables_key = None
+        self.tables_built_at = None
+
+    # --- recording ---
+
+    def begin(self, tenant: int, chain: object, since: float | None = None) -> Episode:
+        """The chain is at risk from `since` (now) unless it already is."""
+        episodes = self.open.setdefault(tenant, {})
+        episode = episodes.get(chain)
+        if episode is None:
+            episode = episodes[chain] = Episode(
+                self.clock() if since is None else since, DEFAULT_STATE
+            )
+            self._stat(tenant)["opened"] += 1
+        return episode
+
+    def set_state(self, tenant: int, chain: object, state: str) -> None:
+        if state in STATES:
+            self.begin(tenant, chain).state = state
+
+    def demand(self, tenant: int, chain: object) -> None:
+        """A request asked for this chain (a hit, or a miss on a key the ledger remembers). The
+        first demand per REUSE_MIN_AGE_S ends the episode with an event; a chain not at risk yet
+        just starts one (its previous demand was not seen, so it has no age)."""
+        now = self.clock()
+        episodes = self.open.setdefault(tenant, {})
+        episode = episodes.get(chain)
+        if episode is None:
+            self.begin(tenant, chain, now)
+            return
+        age = now - episode.start
+        if age < REUSE_MIN_AGE_S:
+            return
+        self._close(tenant, episode, age, True)
+        episode.start, episode.evicted_at = now, None
+        self._stat(tenant)["opened"] += 1
+
+    def evicted(self, tenant: int, chain: object, idle: float, at: float) -> None:
+        self.begin(tenant, chain, at - idle).evicted_at = at
+
+    def lost(self, tenant: int, chain: object, at: float, until: float) -> None:
+        """The ledger dropped the record of an eviction at `at` (its window ended at `until`, or
+        its capacity ran out): when it was the chain's latest, the episode is censored."""
+        episode = self.open.get(tenant, {}).get(chain)
+        if episode is None or episode.evicted_at != at:
+            return
+        del self.open[tenant][chain]
+        self._close(tenant, episode, max(0.0, until - episode.start), False)
+
+    def _close(self, tenant: int, episode: Episode, age: float, event: bool) -> None:
+        self._inc /= 1.0 - 1.0 / EVIDENCE_FADE_OBS
+        if self._inc > 1e9:
+            for row in self.events.values():
+                row[:] = [v / self._inc for v in row]
+            for rows in self.exposure.values():
+                for row in rows.values():
+                    row[:] = [v / self._inc for v in row]
+            self._inc = 1.0
+        top = evidence_bin(age)
+        seconds = self.exposure.setdefault(tenant, {}).get(episode.state)
+        if seconds is None:
+            seconds = self.exposure[tenant][episode.state] = [0.0] * EVIDENCE_BINS
+        for i in range(top + 1):
+            seconds[i] += self._inc * (min(age, EVIDENCE_HI[i]) - EVIDENCE_LO[i])
+        if event:
+            row = self.events.get(tenant)
+            if row is None:
+                row = self.events[tenant] = [0.0] * EVIDENCE_BINS
+            row[top] += self._inc
+        stat = self._stat(tenant)
+        stat["events" if event else "censored"] += 1
+        stat["exposure_s"] += age
+        if age >= REUSE_WINDOW_S:
+            stat["matured_negatives"] += 1  # a full window at risk without a demand
+
+    # --- tables ---
+
+    def _open_exposure(self, now: float) -> dict[int, dict[str, list[float]]]:
+        """Seconds at risk per bin of the episodes still open, per tenant and state."""
+        out: dict[int, dict[str, list[float]]] = {}
+        for tenant, episodes in self.open.items():
+            count: dict[str, list[int]] = {}
+            part: dict[str, list[float]] = {}
+            for episode in episodes.values():
+                age = now - episode.start
+                if age <= 0:
+                    continue
+                top = evidence_bin(age)
+                c = count.setdefault(episode.state, [0] * EVIDENCE_BINS)
+                p = part.setdefault(episode.state, [0.0] * EVIDENCE_BINS)
+                c[top] += 1
+                p[top] += age - EVIDENCE_LO[top]
+            rows = {}
+            for state, c in count.items():
+                row, longer = part[state], 0
+                for i in range(EVIDENCE_BINS - 1, -1, -1):
+                    row[i] += longer * (EVIDENCE_HI[i] - EVIDENCE_LO[i]) if longer else 0.0
+                    longer += c[i]
+                rows[state] = row
+            if rows:
+                out[tenant] = rows
+        return out
+
+    def _kernel(self, h: float) -> list[list[tuple[int, float]]]:
+        kernel = self._kernels.get(h)
+        if kernel is None:
+            reach = max(1, math.ceil(5 * h / EVIDENCE_STEP_LN))
+            kernel = []
+            for j in range(EVIDENCE_BINS):
+                row = []
+                for i in range(max(0, j - reach), min(EVIDENCE_BINS, j + reach + 1)):
+                    z = (i - j) * EVIDENCE_STEP_LN / h
+                    row.append((i, math.exp(-0.5 * z * z)))
+                kernel.append(row)
+            self._kernels.clear()
+            self._kernels[h] = kernel
+        return kernel
+
+    @staticmethod
+    def _smooth(kernel, num: list[float], den: list[float]) -> list[float]:
+        out = []
+        for row in kernel:
+            n = sum(w * num[i] for i, w in row)
+            d = sum(w * den[i] for i, w in row)
+            out.append(n / d if d > 1e-300 and math.isfinite(n / d) else 1.0)
+        return out
+
+    def rebuild(self, curves: Mapping[str, ReturnCurve], knobs: Mapping) -> None:
+        """Rebuild every tenant's hazard multiplier (the P tables are made from it on demand)."""
+        started = time.perf_counter()
+        now = self.clock()
+        self._p_cache.clear()
+        self._rho.clear()
+        self._rho_all = None
+        grids = {state: curve.grid() for state, curve in curves.items()}
+        base = grids[DEFAULT_STATE]
+        if knobs.get("learn", True):
+            kernel = self._kernel(knobs["bandwidth_log"])
+            m_pool, m_own = knobs["pseudo_pool"], knobs["pseudo_tenant"]
+            opened = self._open_exposure(now)
+            tenants = sorted({*self.events, *self.exposure, *opened})
+            d_of: dict[int, list[float]] = {}
+            e_of: dict[int, list[float]] = {}  # events the prior expects from the exposure
+            for t in tenants:
+                d_of[t] = [v / self._inc for v in self.events.get(t, [0.0] * EVIDENCE_BINS)]
+                expect = [0.0] * EVIDENCE_BINS
+                for rows, scale in ((self.exposure.get(t, {}), 1 / self._inc), (opened.get(t, {}), 1.0)):
+                    for state, row in rows.items():
+                        rate = grids.get(state, base).rate
+                        for i in range(EVIDENCE_BINS):
+                            expect[i] += scale * row[i] * rate[i]
+                e_of[t] = expect
+            n = EVIDENCE_BINS
+            D = [sum(d_of[t][i] for t in tenants) for i in range(n)]
+            E = [sum(e_of[t][i] for t in tenants) for i in range(n)]
+            h0 = base.h0
+            self._rho_all = self._smooth(
+                kernel, [D[i] + m_pool * h0[i] for i in range(n)], [E[i] + m_pool * h0[i] for i in range(n)]
+            )
+            for t in tenants:
+                pool = self._smooth(
+                    kernel,
+                    [max(0.0, D[i] - d_of[t][i]) + m_pool * h0[i] for i in range(n)],
+                    [max(0.0, E[i] - e_of[t][i]) + m_pool * h0[i] for i in range(n)],
+                )
+                self._rho[t] = self._smooth(
+                    kernel,
+                    [d_of[t][i] + m_own * pool[i] * h0[i] for i in range(n)],
+                    [e_of[t][i] + m_own * h0[i] for i in range(n)],
+                )
+        self.tables_built_at = now
+        self.rebuilds += 1
+        self.rebuild_ms.append((time.perf_counter() - started) * 1000.0)
+
+    def p(
+        self,
+        tenant: int,
+        curves: Mapping[str, ReturnCurve],
+        knobs: Mapping,
+        state: str = DEFAULT_STATE,
+    ) -> Callable[[float], float]:
+        """P(return within the curve's horizon | idle age) for a tenant's chain: a table lookup
+        (the tables are rebuilt at most every refresh_s, by tick or by the first read after)."""
+        curve = curves.get(state) or curves[DEFAULT_STATE]
+        key = (
+            tuple(id(c) for _, c in sorted(curves.items())),
+            knobs.get("learn", True),
+            knobs["bandwidth_log"],
+            knobs["pseudo_pool"],
+            knobs["pseudo_tenant"],
+        )
+        now = self.clock()
+        if (
+            key != self._tables_key
+            or self.tables_built_at is None
+            or now - self.tables_built_at >= knobs.get("refresh_s", 0.0)
+        ):
+            self.rebuild(curves, knobs)
+            self._tables_key = key
+        cached = self._p_cache.get((tenant, id(curve)))
+        if cached is not None:
+            return cached
+        rho = self._rho.get(tenant, self._rho_all)
+        if rho is None:
+            cached = curve.p  # prior only: exactly the fitted curve
+        else:
+            cached = self._make_p(curve, rho)
+        self._p_cache[tenant, id(curve)] = cached
+        return cached
+
+    @staticmethod
+    def _make_p(curve: ReturnCurve, rho: list[float]) -> Callable[[float], float]:
+        grid = curve.grid()
+        cumulative = [0.0]
+        for r, h in zip(rho, grid.h0):
+            cumulative.append(cumulative[-1] + r * h)
+
+        def hazard_to(u: float) -> float:
+            j = max(0, bisect.bisect_right(EVIDENCE_LO, u) - 1)
+            return cumulative[j] + rho[j] * (grid.ln_s_lo[j] - ln_survival(curve, u))
+
+        def p(age: float) -> float:
+            age = max(REUSE_MIN_AGE_S, age)
+            gap = hazard_to(age + curve.horizon_s) - hazard_to(age)
+            return min(1.0, max(0.0, -math.expm1(-max(0.0, gap))))
+
+        return p
+
+    def export(self) -> dict:
+        now = self.clock()
+        tenants = {}
+        for tenant in sorted({*self.stats, *self.open}):
+            stat = dict(self._stat(tenant))
+            stat["open"] = len(self.open.get(tenant, ()))
+            tenants[str(tenant)] = stat
+        samples = sorted(self.rebuild_ms)
+        return dict(
+            tenants=tenants,
+            opportunities=sum(s["opened"] for s in self.stats.values()),
+            matured_negatives=sum(s["matured_negatives"] for s in self.stats.values()),
+            table_age_s=None if self.tables_built_at is None else now - self.tables_built_at,
+            rebuilds=self.rebuilds,
+            rebuild_ms_p99=samples[min(len(samples) - 1, int(0.99 * len(samples)))] if samples else 0.0,
+        )
+
+
 class ReuseHistory:
     """What eviction cost, and how often idle chunks come back. Numbers only.
 
@@ -946,11 +1333,9 @@ class ReuseHistory:
         # Independent observations per idle-age bucket: one per chain per second, since one
         # request touching a long chain is many slot hits but one return.
         self.support = [0] * (len(REUSE_EDGES_S) + 1)
-        # pool_floor_mode smooth: [returns, trials] per tenant (-1: everyone) on a fine ln-age
-        # grid, each observation weighted by `_inc`, which grows so older ones fade smoothly.
-        # The grid only holds counts: p_smooth reads it through a kernel, never by bin.
-        self.fine: dict[int, list[list[float]]] = {}
-        self._inc = 1.0
+        # pool_floor_mode smooth: survival evidence on independent at-risk episodes (the slot
+        # counters above stay as telemetry and for pool_floor_mode p_return).
+        self.episodes = SurvivalEvidence(clock)
         self._support_seen: set[tuple[object, int]] = set()
         self._support_second = -1
         self.epoch = 0  # bumped by reset(): what was learned or pending before is gone
@@ -961,8 +1346,7 @@ class ReuseHistory:
         cumulative counters stay (they are monotonic); epoch tells a reader a reset happened."""
         self.evicted.clear()
         self.curve.clear()
-        self.fine.clear()
-        self._inc = 1.0
+        self.episodes.reset()
         self.support = [0] * len(self.support)
         self._support_seen.clear()
         self.epoch += 1
@@ -977,23 +1361,6 @@ class ReuseHistory:
             row = self.curve[tenant] = [[0, 0] for _ in range(len(REUSE_EDGES_S) + 1)]
         return row
 
-    def _fine_count(self, tenant: int, age: float, returned: bool) -> None:
-        self._inc /= 1.0 - 1.0 / EVIDENCE_FADE_OBS
-        if self._inc > 1e9:
-            for row in self.fine.values():
-                for cell in row:
-                    cell[0] /= self._inc
-                    cell[1] /= self._inc
-            self._inc = 1.0
-        x = (math.log(max(age, 1.0)) - EVIDENCE_LO_LN) / EVIDENCE_STEP_LN
-        j = min(EVIDENCE_BINS - 1, max(0, round(x)))
-        for who in (tenant, -1):
-            row = self.fine.get(who)
-            if row is None:
-                row = self.fine[who] = [[0.0, 0.0] for _ in range(EVIDENCE_BINS)]
-            row[j][0] += self._inc * returned
-            row[j][1] += self._inc
-
     def _count(
         self,
         tenant: int,
@@ -1002,7 +1369,6 @@ class ReuseHistory:
         chain: object = None,
         age: float = 1.0,
     ) -> None:
-        self._fine_count(tenant, age, returned)
         second = int(self.clock())
         if second != self._support_second:
             self._support_seen.clear()
@@ -1019,8 +1385,13 @@ class ReuseHistory:
                 cell[1] //= 2
 
     def hit(self, tenant: int, idle: float, chain: object = None) -> None:
+        """A slot of a resident chain was used. Slot telemetry only; the chain's demand (once per
+        request, whatever its slot count) is `demand`."""
         if idle >= REUSE_MIN_AGE_S:
             self._count(tenant, self.bucket(idle), True, chain, idle)
+
+    def demand(self, tenant: int, chain: object) -> None:
+        self.episodes.demand(tenant, chain)
 
     def evict(
         self,
@@ -1036,6 +1407,8 @@ class ReuseHistory:
             self.slots[tenant, "evicted_cross"] += 1
         self.evicted.pop(key, None)
         self.evicted[key] = (tenant, evictor, now, self.bucket(idle), chain, idle)
+        if chain is not None:
+            self.episodes.evicted(tenant, chain, idle, now)
         self.drain()
 
     def drain(self) -> None:
@@ -1056,6 +1429,10 @@ class ReuseHistory:
                 self._count(owner, bucket, False, chain, idle)
             else:  # the cap dropped it before its window ended: neither return nor trial
                 self.capacity_drops += 1
+            if chain is not None:  # the ledger lost the chain: censored, never a non-return
+                self.episodes.lost(
+                    owner, chain, at, min(now, at + REUSE_WINDOW_S) if expired else now
+                )
 
     def miss(self, key: bytes, op: str) -> None:
         self.drain()
@@ -1065,7 +1442,11 @@ class ReuseHistory:
         tenant, evictor, at, bucket, chain, idle = entry
         if self.clock() - at > REUSE_WINDOW_S:
             self._count(tenant, bucket, False, chain, idle)
+            if chain is not None:
+                self.episodes.lost(tenant, chain, at, at + REUSE_WINDOW_S)
             return
+        if chain is not None:
+            self.episodes.demand(tenant, chain)
         self.slots[tenant, op] += 1
         if evictor != tenant:
             self.slots[tenant, op + "_cross"] += 1
@@ -1096,48 +1477,18 @@ class ReuseHistory:
         return p
 
     def p_smooth(
-        self, tenant: int, prior: Callable[[float], float], knobs: Mapping[str, float]
+        self,
+        tenant: int,
+        prior: "ReturnCurve | Mapping[str, ReturnCurve]",
+        knobs: Mapping,
+        state: str = DEFAULT_STATE,
     ) -> Callable[[float], float]:
         """The chance a chain of this tenant idle `age` seconds is asked for again, smooth in age:
-        the fitted prior, shrunk toward by evidence (no support threshold, no bucket):
-
-            pooled(a) = (R(a) + m_pool prior(a)) / (N(a) + m_pool)
-            own(a)    = (r(a) + m_tenant pooled(a)) / (n(a) + m_tenant)
-
-        r, n, R, N: returns and trials of the tenant and of everyone, each observation spread
-        over ln-age by a Gaussian kernel of width bandwidth_log (the fine grid only stores
-        counts). No evidence: exactly the prior; a lot: the observed rate near that age."""
-        pooled, own = self.fine.get(-1), self.fine.get(tenant)
-        h, m_pool, m_own = (
-            knobs["bandwidth_log"],
-            knobs["pseudo_pool"],
-            knobs["pseudo_tenant"],
-        )
-        reach = max(1, math.ceil(5 * h / EVIDENCE_STEP_LN))
-
-        def kernel_sums(row, x: float) -> tuple[float, float]:
-            if row is None:
-                return 0.0, 0.0
-            centre = round((x - EVIDENCE_LO_LN) / EVIDENCE_STEP_LN)
-            r = n = 0.0
-            for j in range(
-                max(0, centre - reach), min(EVIDENCE_BINS, centre + reach + 1)
-            ):
-                z = (EVIDENCE_LO_LN + j * EVIDENCE_STEP_LN - x) / h
-                weight = math.exp(-0.5 * z * z) / self._inc
-                r += weight * row[j][0]
-                n += weight * row[j][1]
-            return r, n
-
-        def p(age: float) -> float:
-            x = math.log(max(age, 1.0))
-            base = prior(age)
-            R, N = kernel_sums(pooled, x)
-            shared = (R + m_pool * base) / (N + m_pool)
-            r, n = kernel_sums(own, x)
-            return (r + m_own * shared) / (n + m_own)
-
-        return p
+        the fitted prior's hazard times the evidence multiplier of SurvivalEvidence (tenant
+        shrunk to the pool without the tenant, the pool to the prior). knobs learn=false: the
+        prior itself."""
+        curves = {DEFAULT_STATE: prior} if isinstance(prior, ReturnCurve) else prior
+        return self.episodes.p(tenant, curves, knobs, state)
 
     def export(self) -> dict:
         self.drain()
@@ -1162,6 +1513,7 @@ class ReuseHistory:
                 for t in tenants
             ],
             curve={str(t): row for t, row in self.curve.items() if t == -1},
+            episodes=self.episodes.export(),
         )
 
 
@@ -1277,6 +1629,11 @@ class PoolIndex:
         self._min_share_tenants: int | None = None  # None: module MIN_SHARE_TENANTS
         # pool_floor_mode smooth (set_policy: pool_return_curve, pool_recompute_cost, pool_smooth)
         self.return_curve = load_return_curve(os.environ.get("SOM_POOL_RETURN_CURVE"))
+        # One prior per chain state (all the same until set per state); return_curve is the
+        # DEFAULT_STATE one and what a chain of unknown state gets.
+        self.state_curves = dict.fromkeys(STATES, self.return_curve)
+        self.fair_by = "R"  # which of fair_R / fair_k was set last: the other is derived
+        self.select_ms: deque[float] = deque(maxlen=SELECT_CPU_SAMPLES)
         self.recompute_cost = load_recompute_cost()
         self.smooth = dict(SMOOTH_DEFAULTS)
         self.last_victim_log_value: float | None = (
@@ -1288,6 +1645,12 @@ class PoolIndex:
         self.value_reordered = (
             0  # of those, plans whose order differs from plain LRU order
         )
+
+    def refresh_evidence(self) -> None:
+        """Rebuild the return-evidence tables when they are older than refresh_s (the server's
+        tick calls this, so eviction normally only looks tables up)."""
+        if self.pool_floor_mode == "smooth":
+            self.reuse.p_smooth(UNATTRIBUTED, self.state_curves, self.smooth)
 
     @property
     def active_window_s(self) -> float:
@@ -1460,11 +1823,9 @@ class PoolIndex:
             self.nevict += 1
 
     def _touch(self, slot: int) -> None:
-        self.reuse.hit(
-            self.tenant[slot],
-            self.clock() - self.used_at[slot],
-            (self.tenant[slot], self.conv[slot] or ~slot),
-        )
+        chain = (self.tenant[slot], self.conv[slot] or ~slot)
+        self.reuse.hit(self.tenant[slot], self.clock() - self.used_at[slot], chain)
+        self.reuse.demand(self.tenant[slot], chain)
         self.lru.move_to_end(slot)
         self.tenant_lru[self.tenant[slot]].move_to_end(slot)
         self.recency += 1
@@ -1560,7 +1921,8 @@ class PoolIndex:
         done: set[int] = set()
         seen_chains: set[int] = set()
         yielded = scanned = total = 0
-        for slot in list(self.tenant_lru.get(tenant, ())):
+        order = list(self.tenant_lru.get(tenant, ()))
+        for position, slot in enumerate(order):
             if slot in done:
                 continue
             conv = self.conv[slot]
@@ -1599,6 +1961,18 @@ class PoolIndex:
             yielded += bool(chain_chunks)
             total += len(chain_chunks)
             if yielded >= window or scanned >= CHAIN_SCAN or total >= limit:
+                if any(
+                    s not in done and self.conv[s] not in seen_chains
+                    for s in order[position + 1 :]
+                ):  # chains were left unconsidered
+                    why = (
+                        "window"
+                        if yielded >= window
+                        else "scan"
+                        if scanned >= CHAIN_SCAN
+                        else "limit"
+                    )
+                    self.counts["chain_truncated_" + why] += 1
                 return
 
     def _active(self, requester: int | None = None) -> set[int]:
@@ -1630,9 +2004,12 @@ class PoolIndex:
                 *([] if requester is None else [requester]),
             }:
                 idle = max(0.0, now - self.last_seen.get(tenant, now))
-                weight[tenant] = self.reuse.p_smooth(
-                    tenant, self.return_curve.p, self.smooth
-                )(idle)
+                p = self.reuse.p_smooth(tenant, self.state_curves, self.smooth)(idle)
+                # Expected useful resident demand: the chance of returning times whether
+                # there is anything to protect (1 - exp(-slots held): 0 for none, smooth in
+                # between). The requester is current demand and needs no residents.
+                held = 1.0 if tenant == requester else -math.expm1(-self.used.get(tenant, 0))
+                weight[tenant] = p * held
             return weight
         for tenant, seen in self.last_seen.items():
             idle = max(0.0, now - seen)
@@ -1672,12 +2049,13 @@ class PoolIndex:
         def chain_p(tenant: int, chunks: list[Chunk]) -> float:
             if tenant not in curves:
                 curves[tenant] = self.reuse.p_smooth(
-                    tenant, self.return_curve.p, self.smooth
+                    tenant, self.state_curves, self.smooth
                 )
             age = min(now - max(self.used_at[s] for s in c.members) for c in chunks)
             return curves[tenant](max(0.0, age))
 
         tokens = float(self.chunk_tokens or 1)
+        started = time.perf_counter()
         chosen = select_victims_smooth(
             n,
             self.used,
@@ -1698,6 +2076,7 @@ class PoolIndex:
             partial,
             self.smooth,
         )
+        self.select_ms.append((time.perf_counter() - started) * 1000.0)
         if chosen is None:
             return None
         victims: list[tuple[str, int]] = []
@@ -1999,6 +2378,7 @@ class PoolIndex:
             else:
                 break
             self.reuse.stored(key)
+            self.reuse.episodes.begin(tenant, (tenant, conv or ~slot))
             self.phase[slot], self.pins[slot], self.writer[slot] = WRITING, 0, rank
             self.gen[slot] += 1
             self.tenant[slot], self.cls[slot], self.conv[slot] = tenant, cls, conv
@@ -2141,6 +2521,11 @@ class PoolIndex:
         out-of-range values are ignored; returns what is in force."""
         if isinstance(policy, dict):
             self._apply_policy(policy)
+        by_state = (
+            dict(pool_return_curve_states={s: c.params() for s, c in self.state_curves.items()})
+            if any(c is not self.return_curve for c in self.state_curves.values())
+            else {}
+        )
         return dict(
             evict_value=self.evict_value,
             pool_share=self.pool_share,
@@ -2150,6 +2535,7 @@ class PoolIndex:
             pool_return_curve=self.return_curve.params(),
             pool_recompute_cost=dict(self.recompute_cost),
             pool_smooth=dict(self.smooth),
+            **by_state,
         )
 
     def _apply_policy(self, policy: dict) -> None:
@@ -2166,9 +2552,18 @@ class PoolIndex:
             self._min_share_tenants = tenants
         if policy.get("pool_floor_mode") in FLOOR_MODES:
             self.pool_floor_mode = policy["pool_floor_mode"]
-        curve = ReturnCurve.parse(policy.get("pool_return_curve"))
-        if curve is not None:
-            self.return_curve = curve
+        raw_curve = policy.get("pool_return_curve")
+        if isinstance(raw_curve, dict) and set(raw_curve) & set(STATES):
+            for state, params in raw_curve.items():  # a prior curve per chain state
+                curve = ReturnCurve.parse(params) if state in STATES else None
+                if curve is not None:
+                    self.state_curves[state] = curve
+            self.return_curve = self.state_curves[DEFAULT_STATE]
+        else:
+            curve = ReturnCurve.parse(raw_curve)
+            if curve is not None:
+                self.return_curve = curve
+                self.state_curves = dict.fromkeys(STATES, curve)
         cost = policy.get("pool_recompute_cost")
         if isinstance(cost, dict):
             for name in self.recompute_cost:
@@ -2177,8 +2572,19 @@ class PoolIndex:
         smooth = policy.get("pool_smooth")
         if isinstance(smooth, dict):
             for name, (lo, hi) in SMOOTH_RANGES.items():
-                if _finite(smooth.get(name), lo, hi):
+                if name not in ("fair_R", "fair_k") and _finite(smooth.get(name), lo, hi):
                     self.smooth[name] = float(smooth[name])
+            if type(smooth.get("learn")) is bool:
+                self.smooth["learn"] = smooth["learn"]
+            if _finite(smooth.get("fair_R"), *SMOOTH_RANGES["fair_R"]):  # R wins over k
+                self.smooth["fair_R"], self.fair_by = float(smooth["fair_R"]), "R"
+            elif _finite(smooth.get("fair_k"), *SMOOTH_RANGES["fair_k"]):
+                self.smooth["fair_k"], self.fair_by = float(smooth["fair_k"]), "k"
+            clip = self.smooth["fair_clip"]
+            if self.fair_by == "R":
+                self.smooth["fair_k"] = fair_k_from_R(self.smooth["fair_R"], clip)
+            else:
+                self.smooth["fair_R"] = fair_R_from_k(self.smooth["fair_k"], clip)
 
     def op_reset(self, rank, drop_ready):
         """Forget what this rank holds: pins, reservations, unpublished writes.
@@ -2271,6 +2677,18 @@ class PoolIndex:
             }
             if self.pool_floor_mode == "smooth"
             else {},
+            floor_weights=(
+                {str(t): w for t, w in self.return_weights().items() if t != UNATTRIBUTED}
+                if self.pool_floor_mode == "smooth"
+                else {}
+            ),
+            pool_select_ms_p99=percentile(self.select_ms, 0.99),
+            pool_select_calls=len(self.select_ms),
+            chain_truncated={
+                k[len("chain_truncated_") :]: v
+                for k, v in self.counts.items()
+                if k.startswith("chain_truncated_")
+            },
             evict_victim_log_value=self.last_victim_log_value,
             evictions_by_reason={
                 k[len("evict_") :]: v
@@ -2632,6 +3050,7 @@ class Server:
         if self.index is None:
             return
         self._flush_deltas()
+        self.index.refresh_evidence()
         now = self.clock()
         if self.subscribers and now - self.stats_at >= STATS_EVERY_S:
             self.stats_at = now
