@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
+import os
 import time
 from collections import Counter
 from collections.abc import (
@@ -79,6 +80,8 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.metrics.host_load_trace import HostLoadTrace
+from vllm.v1.metrics.step_log import ENV as STEP_LOG_ENV
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -284,6 +287,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # it cannot write.
         self.access_mode: OffloadAccessMode = spec.access_mode
         self._connector_stats = OffloadingConnectorStats()
+        # Host-KV restore timings for the step log (metrics/host_load_trace.py).
+        self.host_load_trace: HostLoadTrace | None = (
+            HostLoadTrace() if os.environ.get(STEP_LOG_ENV) else None
+        )
+        # Why the last lookup asked the scheduler to ask again.
+        self._defer_reason = "other"
         self._manager_results = _ManagerResults()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -779,6 +788,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 "Offloading manager delayed request %s as backend requested",
                 req_status.req.request_id,
             )
+            self._defer_reason = "retry"
             return None, full_attention_hit_boundary
 
         # Possibly delay the request if any hit chunk is already being loaded.
@@ -805,6 +815,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         " chunks are already being loaded",
                         req_status.req.request_id,
                     )
+                    self._defer_reason = "sibling_loading"
                     return None, full_attention_hit_boundary
 
         logger.debug(
@@ -1127,6 +1138,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 "Delaying request %s since it still has in-flight transfers",
                 request.request_id,
             )
+            if self.host_load_trace is not None:
+                self.host_load_trace.poll(request.request_id, "inflight")
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
@@ -1145,6 +1158,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
+            self._defer_reason = "other"
             num_hit_tokens = self._plan_load(
                 req_status, max_num_new_tokens, _LookupProbe()
             )
@@ -1159,6 +1173,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
             self._release_plan(req_status)
+        if self.host_load_trace is not None:
+            if num_hit_tokens is None:
+                self.host_load_trace.poll(request.request_id, self._defer_reason)
+            else:
+                self.host_load_trace.polled_out(request.request_id)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
@@ -1166,10 +1185,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
 
+    def _commit_hits(self, keys, req_context):
+        """manager.commit_hits, timed for the step log."""
+        trace = self.host_load_trace
+        if trace is None:
+            return self.manager.commit_hits(keys, req_context)
+        started = trace.clock()
+        try:
+            return self.manager.commit_hits(keys, req_context)
+        finally:
+            trace.commit(req_context.req_id, trace.clock() - started)
+
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
         if req_status.load_sources:
-            self.manager.commit_hits((), req_status.make_req_context())
+            self._commit_hits((), req_status.make_req_context())
             req_status.load_sources = {}
         req_status.partial_tail_boundary = None
 
@@ -1208,7 +1238,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
 
         # Commit to the keys this load reads; None means they cannot all be served.
-        sources = self.manager.commit_hits(
+        sources = self._commit_hits(
             keys, req_status.make_req_context(probe.load_tier_filter)
         )
         if sources is None and probe.load_tier_filter is not _PRIMARY_ONLY:
@@ -1246,6 +1276,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
                 len(unreadable),
             )
+            self._defer_reason = "hit_pending"
             return None
         return num_hit_tokens
 
@@ -1289,7 +1320,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         while hi - lo > 1:
             mid = (lo + hi) // 2
             keys = self._keys_to_commit(req_status, mid * unit)
-            sources = self.manager.commit_hits(keys, req_context)
+            sources = self._commit_hits(keys, req_context)
             if sources is None:
                 hi = mid
             else:
@@ -1303,7 +1334,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if sources is None and num_cached_tokens > local_tokens:
             # The refused probe released the plan; commit the winner again.
             keys = self._keys_to_commit(req_status, num_cached_tokens)
-            sources = self.manager.commit_hits(keys, req_context)
+            sources = self._commit_hits(keys, req_context)
             if sources is None:
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
@@ -1312,6 +1343,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if lo == floor_idx:
             return floor
         if not self._confirm_readable(req_status, num_cached_tokens, probe):
+            self._defer_reason = "hit_pending"
             return None
         return num_cached_tokens - local_tokens
 
@@ -1632,9 +1664,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
+        trace = self.host_load_trace
+        pin_start = trace.clock() if trace is not None else 0
         src_spec = self.manager.prepare_load(
             keys_to_load, req_status.make_req_context()
         )
+        if trace is not None:
+            trace.pin(request.request_id, trace.clock() - pin_start)
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
@@ -1654,6 +1690,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
         req_status.transfer_jobs.add(load_job_id)
+        if trace is not None:
+            # Bytes are an estimate per worker, as the sync-load budget counts them.
+            trace.submit(
+                request.request_id,
+                load_job_id,
+                sum(1 for block_id in dst_block_ids if block_id != 0),
+                num_external_tokens * self.config.kv_bytes_per_token,
+                sync_load,
+            )
         self._job_statuses[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
             pending_count=self.config.num_workers,
@@ -2166,6 +2211,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 )
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
+                if self.host_load_trace is not None:
+                    self.host_load_trace.finish(job_id)
             if self._block_id_to_pending_jobs:
                 # Sliding window blocks are tracked from store creation
                 # and must be cleaned up unconditionally.
@@ -2371,6 +2418,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         ids[j] if j < len(ids) else 0 for j in range(len(block_ids))
                     ]
 
+        if self.host_load_trace is not None:
+            self.host_load_trace.drop_jobs()
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
         if self._job_statuses:

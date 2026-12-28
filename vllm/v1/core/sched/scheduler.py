@@ -285,6 +285,11 @@ class Scheduler(SchedulerInterface):
             )
 
             self.requires_kv_delivery = self.connector.requires_kv_delivery
+            if self.step_log is not None:
+                # Host-KV restore timings, when the connector keeps them.
+                self.step_log.host_load = getattr(
+                    self.connector, "host_load_trace", None
+                )
 
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,

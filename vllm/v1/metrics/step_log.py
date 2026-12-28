@@ -44,8 +44,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from vllm.v1.metrics.host_load_trace import REQUEST_FIELDS, STEP_FIELDS
+
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.metrics.host_load_trace import HostLoadTrace
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request
 
@@ -148,6 +151,8 @@ class StepLog:
         self._joins: deque[Any] = deque()
         self._open: dict[int, _Open] = {}
         self._reqs: dict[str, _Req] = {}
+        # Set by the scheduler when the offloading connector times host-KV restores.
+        self.host_load: HostLoadTrace | None = None
         self._wake = threading.Event()
         self._stop = False
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
@@ -312,8 +317,11 @@ class StepLog:
             prefill_deferred_tokens=prefill_deferred_tokens,
             prefill_overrun=prefill_overrun,
             prefill_overrun_reason=prefill_overrun_reason,
-            host_load_blocks=None,
-            host_load_bytes=None,
+            **(
+                dict.fromkeys(STEP_FIELDS)
+                if self.host_load is None
+                else self.host_load.take_step()
+            ),
         )
         for reason, count in bypass_counts.items():
             row[f"bypass_{reason}"] = count
@@ -427,6 +435,11 @@ class StepLog:
     def on_finish(self, request: Request, unfinished: bool = False) -> None:
         """The request's row; at shutdown, running requests get one without a finish."""
         state = self._reqs.pop(request.request_id, None)
+        host = (
+            None
+            if self.host_load is None
+            else self.host_load.take_request(request.request_id)
+        )
         if state is None:
             return
         prompt = request.num_prompt_tokens
@@ -460,8 +473,33 @@ class StepLog:
                 steps=state.steps,
                 preemptions=request.num_preemptions,
                 status=request.status.name,
+                **self._host_request_fields(state, host),
             )
         )
+
+    @staticmethod
+    def _host_request_fields(
+        state: _Req, host: tuple[dict[str, int], int | None] | None
+    ) -> dict[str, int | None]:
+        """The host-KV restore timings of a request, all None if it never read the
+        host tier. `host_finish_to_first_sched_ns` is None for a load that finished
+        after the request was first scheduled (a synchronous load)."""
+        fields: dict[str, int | None] = dict.fromkeys(
+            (*REQUEST_FIELDS, "host_finish_to_first_sched_ns")
+        )
+        if host is None:
+            return fields
+        values, finish_ns = host
+        fields.update(values)
+        if (
+            finish_ns is not None
+            and state.first_scheduled_ns is not None
+            and state.first_scheduled_ns >= finish_ns
+        ):
+            fields["host_finish_to_first_sched_ns"] = (
+                state.first_scheduled_ns - finish_ns
+            )
+        return fields
 
     # Writer thread -------------------------------------------------------
 
