@@ -140,6 +140,9 @@ class Chunk:
     stamp: int = 0  # recency stamp of its oldest piece (smaller = older)
     # stamp of the chain's oldest block (pool_share off compares it); None: use stamp
     chain_stamp: int | None = None
+    # A restore can end here: the chunk holds every group, tail groups included (always true for
+    # a model with no tail groups). Chunks above a chain's highest such chunk can never be restored.
+    tail: bool = True
 
     @property
     def members(self) -> tuple[int, ...]:
@@ -656,11 +659,19 @@ def select_victims_smooth(
     cost_ms: Callable[[Chunk], float],
     partial: bool = False,
     knobs: Mapping[str, float] = SMOOTH_DEFAULTS,
+    span_ms: Callable[[int, int], float] | None = None,
 ) -> list[tuple[str, Chunk, float]] | None:
     """pool_floor_mode smooth: after every chunk, the victim is the chain tail (chunks go tail
     first, so a chain never keeps blocks behind a hole) with the least
 
-        value = P(return | chain idle age) x recompute_ms(chunk) / slots   x fairness x batch
+        value = P(return | chain idle age) x recompute_ms(segment) / slots(segment)   x fairness x batch
+
+    where a segment is a restore endpoint (a chunk with a tail-group piece) with the chunks
+    under it down to the next endpoint: what its loss stops a restore from reaching, over the
+    slots that buy it (span_ms(a, b): GPU-ms to prefill tokens a..b of a prefix, from the
+    positions; without it the sum of cost_ms over the segment's chunks). A hybrid chain's 8-slot tail chunk therefore carries the whole prefix's
+    value over the whole chain's slots, not one chunk's. A chunk with no endpoint at or above
+    it (stranded) is worth nothing and goes first.
 
     over all tenants at once; there is no tenant pick. fairness = exp(k x), rising smoothly as a
     tenant's holdings fall below its floor; batch = exp(-batch_k B / (BATCH_CAP C)) for a batch
@@ -672,6 +683,7 @@ def select_victims_smooth(
     used, batch_used = dict(used), dict(batch_used)
     plans: dict[int, dict[object, deque[Chunk]]] = {}
     prob: dict[tuple[int, object], float] = {}
+    density: dict[tuple[int, int], float] = {}  # (tenant, endpoint chunk id) -> ms per slot
     heaps: dict[tuple[int, bool], list] = {}
     exhausted: set[int] = set()
     taken: set[int] = set()
@@ -692,7 +704,7 @@ def select_victims_smooth(
         value = (
             0.0
             if tail.on_disk
-            else (prob[tenant, chain] * cost_ms(tail) / max(1, tail.slots))
+            else prob[tenant, chain] * density.get((tenant, tail.id), 0.0)
         )
         seq += 1
         age = tail.stamp if tail.chain_stamp is None else tail.chain_stamp
@@ -700,6 +712,17 @@ def select_victims_smooth(
             heaps.setdefault((tenant, tail.cls == BATCH), []),
             (math.log(max(value, 1e-30)), age, seq, chain),
         )
+
+    def segment(tenant: int, members: list[Chunk], below: int) -> None:
+        """Price the segment `members` (endpoint first) whose next endpoint down ends at `below`."""
+        if not (members and members[0].tail):
+            return
+        end = members[0].pos
+        if span_ms is not None and 0 <= below < end:
+            cost = span_ms(below, end)
+        else:
+            cost = sum(map(cost_ms, members))
+        density[tenant, members[0].id] = cost / max(1, sum(c.slots for c in members))
 
     def refill(tenant: int) -> bool:
         chains: dict[object, deque[Chunk]] = {}
@@ -711,7 +734,19 @@ def select_victims_smooth(
         heaps.pop((tenant, False), None)
         heaps.pop((tenant, True), None)
         for chain, queue in chains.items():
-            prob[tenant, chain] = chain_p(tenant, list(queue))
+            listed = list(queue)
+            prob[tenant, chain] = chain_p(tenant, listed)
+            if not listed[0].chain:  # unknown chain: one chunk, valued on its own
+                density[tenant, listed[0].id] = cost_ms(listed[0]) / max(
+                    1, listed[0].slots
+                )
+                continue
+            start = 0  # chunks go tail first: an endpoint opens its segment
+            for i, chunk in enumerate(listed):
+                if chunk.tail:
+                    segment(tenant, listed[start:i], chunk.pos)
+                    start = i
+            segment(tenant, listed[start:], 0)
         for chain in list(chains):
             push(tenant, chain)
         return True
@@ -1934,6 +1969,9 @@ class PoolIndex:
             pos=self.pos[first],
             slots=len(pieces),
             pieces=tuple(pieces),
+            tail=not self.tail_groups
+            or {int.from_bytes(self.key[p][-4:], "big") for p in pieces}
+            >= set(self.group_ids),
         )
 
     def _write_ceiling(
@@ -2128,6 +2166,7 @@ class PoolIndex:
             lambda c: recompute_ms(self.recompute_cost, c.pos, tokens),
             partial,
             self.smooth,
+            lambda a, b: recompute_ms(self.recompute_cost, b, float(b - a)),
         )
         self.select_ms.append((time.perf_counter() - started) * 1000.0)
         if chosen is None:
