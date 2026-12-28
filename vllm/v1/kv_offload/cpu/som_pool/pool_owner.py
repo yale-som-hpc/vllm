@@ -1670,6 +1670,7 @@ class PoolIndex:
         self.pos = [-1] * n
         self.stamp = [0] * n  # recency counter value at the last publish or touch
         self.used_at = [0.0] * n  # clock time of the same
+        self.born = [0] * n  # recency counter value at the publish only: the order blocks were stored in
         self.evict_age_s: float | None = (
             None  # EWMA of idle time of evicted READY slots
         )
@@ -1851,6 +1852,7 @@ class PoolIndex:
         self.lru[slot] = None
         self.recency += 1
         self.stamp[slot] = self.recency
+        self.born[slot] = self.recency
         self.used_at[slot] = self.clock()
         self.tenant_lru.setdefault(self.tenant[slot], OrderedDict())[slot] = None
         if self.conv[slot]:
@@ -2282,30 +2284,57 @@ class PoolIndex:
 
     def _restore_state(self, slots: Iterable[int]) -> tuple[int, frozenset[int], frozenset[int]] | None:
         """(usable restore boundary in tokens, endpoint positions, stranded slots) of a chain's
-        READY slots, read the way the connector does: a position is covered when every
-        full-attention group has a key there and the covered positions follow each other by at
-        most one chunk; an endpoint is a covered position where every group (tail groups too)
-        has a key; the boundary is the last endpoint (0: none). Stranded slots lie above it.
-        None when a position is unknown."""
-        groups: dict[int, set[int]] = {}
+        READY slots, read the way the connector does (and gw_exact.host_tokens, which pool_tail_test
+        checks it against). A block is a stem (the key without its group) at a position; the
+        chain links stems in store order, and a different stem at a linked position is a branch
+        that drops the later positions it linked before. The full-attention groups must be
+        complete at every chunk from the first (no gap, not even one chunk wide: a partial block
+        cannot bridge a missing aligned chunk). A chunk of the run is an endpoint when the tail
+        groups are there too. A partial block (a position inside a chunk) is an endpoint when
+        every group is there and its chunk is the run's next one or earlier; the newest such
+        partial or the last chunk endpoint, whichever is later, is the boundary (0: none).
+        Stranded slots lie above it. None when a position is unknown or chunk_tokens is not set."""
+        step = self.chunk_tokens
+        if not step:
+            return None
+        tail = sum(1 << g for g in self.tail_groups)
+        full = sum(1 << g for g in self.group_ids if g not in self.tail_groups)
+        masks: dict[bytes, int] = {}
+        chain: dict[int, bytes] = {}
+        slots = sorted(slots, key=self.born.__getitem__)
         for slot in slots:
-            position = self.pos[slot]
-            if position < 0 or self.key[slot] is None:
+            position, key = self.pos[slot], self.key[slot]
+            if position < 0 or key is None:
                 return None
-            groups.setdefault(position, set()).add(int.from_bytes(self.key[slot][-4:], "big"))
-        every = set(self.group_ids)
-        full = every - set(self.tail_groups)
-        endpoints: set[int] = set()
-        previous = 0
-        for position in sorted(groups):
-            if not full <= groups[position]:
+            stem = key[:-4]
+            masks[stem] = masks.get(stem, 0) | 1 << int.from_bytes(key[-4:], "big")
+            if position == 0:
                 continue
-            if self.chunk_tokens and position - previous > self.chunk_tokens:
+            before = chain.get(position)
+            if before is not None and before != stem:
+                for later in [p for p in chain if p > position]:
+                    del chain[later]
+            chain[position] = stem
+        endpoints: set[int] = set()
+        end = restorable = 0
+        while full and (stem := chain.get(end + step)) is not None:
+            mask = masks[stem]
+            if mask & full != full:
                 break
-            previous = position
-            if every <= groups[position]:
+            end += step
+            if mask & tail == tail:
+                restorable = end
+                endpoints.add(end)
+        boundary = restorable
+        newest = True
+        for position in reversed(list(chain)) if full else ():
+            if not position % step or position - position % step > end:
+                continue
+            mask = masks[chain[position]]
+            if mask & full == full and mask & tail == tail:
                 endpoints.add(position)
-        boundary = max(endpoints, default=0)
+                if newest:
+                    boundary, newest = max(position, restorable), False
         stranded = frozenset(s for s in slots if self.pos[s] > boundary)
         return boundary, frozenset(endpoints), stranded
 
@@ -2387,7 +2416,10 @@ class PoolIndex:
 
     def _tail_seen(self, key: bytes, op: str) -> None:
         """A key a recorded decision removed was asked for again. op store: it was recomputed and
-        put back (restore_after_tail_loss, with the seconds since its removal); lease or probe:
+        put back (restore_after_tail_loss, with the seconds since its removal). That counts
+        removed keys stored again, not engine restores: whether an engine restored the
+        conversation from the pool afterwards is a separate measurement (the per-attempt engine
+        join). lease or probe:
         a restore the removal denied (tail_loss_missed, once per key)."""
         entry = self.tail_pending.get(key) if self.tail_pending else None
         if entry is None:
