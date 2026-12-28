@@ -92,6 +92,15 @@ CHAIN_WINDOW = (
 EVICT_VALUE_CHAINS = 256  # chains scored per victim choice with evict_value
 EVICT_VALUE_CHUNKS = 2048  # chunks scored at most
 CHAIN_SCAN = 512  # chains (or lone chunks) looked at while finding those
+# Restore-boundary loss accounting (TailLoss): histogram edges in tokens (a last bucket takes
+# the rest), decision records kept, chains examined per decision, removed keys remembered for
+# the re-store join, and how many loss-free decisions share one record.
+TAIL_LOSS_EDGES = (1, 1024, 4096, 16384, 32768, 65536, 131072)
+TAIL_LOSS_RECORDS = 256
+TAIL_LOSS_CHAINS = 64
+TAIL_LOSS_PENDING = 20000
+TAIL_LOSS_SAMPLE = 16
+TAIL_LOSS_EVENTS = 1000
 EVICT_AGE_ALPHA = 0.1  # weight of the newest eviction in host_evict_age_s
 LINK_BUFFER_BYTES = 64 << 20  # an observer's unsent replies; past this it is dropped
 # Change stream: deltas are JSON lines; a subscriber that falls this far behind is dropped.
@@ -1647,6 +1656,11 @@ class PoolIndex:
         # WRITING slots of ranks whose engine died, by rank, held until the worker exits.
         self.held: dict[int, list[int]] = {0: [], 1: []}
         self.counts: Counter[str] = Counter()
+        # Eviction decisions that cut a chain's restore boundary (see _tail_end).
+        self.tail_hist = [0] * (len(TAIL_LOSS_EDGES) + 1)
+        self.tail_records: deque[dict] = deque(maxlen=TAIL_LOSS_RECORDS)
+        self.tail_pending: OrderedDict[bytes, list] = OrderedDict()
+        self.tail_events: list[tuple[str, dict]] = []  # for the owner's log, drained by tick
         self.clock = clock
         self.pin_cap = max(0.0, pin_cap)
         # Ownership, set when a slot is allocated: tenant, class, conversation tag, end token.
@@ -2264,6 +2278,139 @@ class PoolIndex:
                     victims.append((reason, slot))
         return victims
 
+    # --- restore-boundary accounting (counters and records only: it decides nothing) ---
+
+    def _restore_state(self, slots: Iterable[int]) -> tuple[int, frozenset[int], frozenset[int]] | None:
+        """(usable restore boundary in tokens, endpoint positions, stranded slots) of a chain's
+        READY slots, read the way the connector does: a position is covered when every
+        full-attention group has a key there and the covered positions follow each other by at
+        most one chunk; an endpoint is a covered position where every group (tail groups too)
+        has a key; the boundary is the last endpoint (0: none). Stranded slots lie above it.
+        None when a position is unknown."""
+        groups: dict[int, set[int]] = {}
+        for slot in slots:
+            position = self.pos[slot]
+            if position < 0 or self.key[slot] is None:
+                return None
+            groups.setdefault(position, set()).add(int.from_bytes(self.key[slot][-4:], "big"))
+        every = set(self.group_ids)
+        full = every - set(self.tail_groups)
+        endpoints: set[int] = set()
+        previous = 0
+        for position in sorted(groups):
+            if not full <= groups[position]:
+                continue
+            if self.chunk_tokens and position - previous > self.chunk_tokens:
+                break
+            previous = position
+            if every <= groups[position]:
+                endpoints.add(position)
+        boundary = max(endpoints, default=0)
+        stranded = frozenset(s for s in slots if self.pos[s] > boundary)
+        return boundary, frozenset(endpoints), stranded
+
+    def _tail_begin(self, victims: list[tuple[str, int]]) -> dict | None:
+        """Before a decision's victims are retired: the restore state of each chain they touch."""
+        try:
+            by_chain: dict[tuple[int, int], set[int]] = {}
+            for _, slot in victims:
+                if self.conv[slot]:
+                    by_chain.setdefault((self.tenant[slot], self.conv[slot]), set()).add(slot)
+            self.counts["tail_loss_chains_skipped"] += max(0, len(by_chain) - TAIL_LOSS_CHAINS)
+            watch = {}
+            for chain in list(by_chain)[:TAIL_LOSS_CHAINS]:
+                state = self._restore_state(self.chains[chain])
+                if state is None:
+                    self.counts["tail_loss_unknown_layout"] += 1
+                else:
+                    watch[chain] = (by_chain[chain], state, {s: self.key[s] for s in by_chain[chain]})
+            return watch
+        except Exception:
+            self.counts["tail_loss_errors"] += 1
+            return None
+
+    def _tail_end(self, watch: dict | None, victims: list[tuple[str, int]], requester: int, op: str) -> None:
+        """After the victims are retired: what each touched chain lost. Counters always; a record
+        for every decision that cut a boundary or stranded a slot, and one in TAIL_LOSS_SAMPLE
+        of the others. Removed keys of a recorded decision are remembered to join a later
+        re-store (_tail_seen)."""
+        if not watch:
+            return
+        try:
+            reason = victims[0][0] if victims else ""
+            now = self.clock()
+            for (tenant, conv), (gone, before, keys) in watch.items():
+                after = self._restore_state(self.chains.get((tenant, conv), ()))
+                if after is None:
+                    self.counts["tail_loss_unknown_layout"] += 1
+                    continue
+                (b0, ends0, strand0), (b1, ends1, strand1) = before, after
+                loss = max(0, b0 - b1)
+                removed_endpoints = len(ends0 - ends1)
+                created = len(strand1 - strand0)
+                reclaimed = len(strand0 & gone)
+                self.counts["tail_loss_decisions"] += 1
+                self.counts["endpoint_removals"] += removed_endpoints
+                self.counts["stranded_slots_created"] += created
+                self.counts["stranded_slots_reclaimed"] += reclaimed
+                if loss:
+                    self.counts["tail_loss_chains"] += 1
+                    self.counts["tail_loss_tokens"] += loss
+                    self.tail_hist[bisect.bisect_right(TAIL_LOSS_EDGES, loss)] += 1
+                    if b1 == 0:
+                        self.counts["tail_loss_full_misses"] += 1
+                interesting = bool(loss or created)
+                if not interesting and self.counts["tail_loss_decisions"] % TAIL_LOSS_SAMPLE:
+                    continue
+                record = dict(
+                    t=round(now, 3), tenant=tenant, conv=conv, op=op, requester=requester,
+                    reason=reason, victims=len(gone), endpoints_removed=removed_endpoints,
+                    boundary_before=b0, boundary_after=b1, loss=loss,
+                    stranded_created=created, stranded_reclaimed=reclaimed, restored=0,
+                )  # fmt: skip
+                self.tail_records.append(record)
+                self._tail_event("loss", record)
+                if interesting:
+                    for key in keys.values():
+                        self.tail_pending[key] = [now, tenant, conv, record, False]
+                        self.tail_pending.move_to_end(key)
+                    while len(self.tail_pending) > TAIL_LOSS_PENDING:
+                        self.tail_pending.popitem(last=False)
+        except Exception:
+            self.counts["tail_loss_errors"] += 1
+
+    def _tail_event(self, kind: str, record: dict) -> None:
+        if len(self.tail_events) < TAIL_LOSS_EVENTS:
+            self.tail_events.append((kind, dict(record)))
+        else:
+            self.counts["tail_loss_events_dropped"] += 1
+
+    def _tail_seen(self, key: bytes, op: str) -> None:
+        """A key a recorded decision removed was asked for again. op store: it was recomputed and
+        put back (restore_after_tail_loss, with the seconds since its removal); lease or probe:
+        a restore the removal denied (tail_loss_missed, once per key)."""
+        entry = self.tail_pending.get(key) if self.tail_pending else None
+        if entry is None:
+            return
+        at, _, _, record, missed = entry
+        age = self.clock() - at
+        if age > REUSE_WINDOW_S:
+            del self.tail_pending[key]
+            return
+        if op != "store":
+            if not missed:
+                entry[4] = True
+                self.counts["tail_loss_missed"] += 1
+                record["missed"] = record.get("missed", 0) + 1
+            return
+        del self.tail_pending[key]
+        self.counts["restore_after_tail_loss"] += 1
+        self.counts["restore_after_tail_loss_s"] += age
+        record["restored"] += 1
+        if record["restored"] == 1:
+            record["first_restore_s"] = round(age, 3)
+            self._tail_event("restore", record)
+
     def _evicted(self, reason: str, slot: int, requester: int) -> None:
         self.counts["evictions_taken"] += 1
         age = max(0.0, self.clock() - self.used_at[slot])
@@ -2298,6 +2445,7 @@ class PoolIndex:
         slot = self._best(key)
         if slot < 0:
             self.reuse.probe(key)
+            self._tail_seen(key, "probe")
             return [MISSING, -1, 0, -1]
         if touch and self.phase[slot] == READY:
             self._touch(slot)
@@ -2340,6 +2488,7 @@ class PoolIndex:
         for slot in slots:
             if slot < 0:
                 self.reuse.miss(keys[len(replies)], "lease")
+                self._tail_seen(keys[len(replies)], "lease")
                 replies.append([MISSING, -1, 0, -1])
             elif self.phase[slot] == READY and refused:
                 replies.append([MISSING, -1, 0, PIN_REFUSED])
@@ -2471,12 +2620,13 @@ class PoolIndex:
         evicted: list[bytes] = []
         deficit = len(keys) - len(reserved) - len(self.free)
         if deficit > 0:
-            for reason, victim in self._victims(
-                deficit, keep, tenant, partial=True, conv=conv
-            ):
+            victims = self._victims(deficit, keep, tenant, partial=True, conv=conv)
+            watch = self._tail_begin(victims)
+            for reason, victim in victims:
                 evicted.append(self.key[victim])
                 self._evicted(reason, victim, tenant)
                 self._retire(victim)
+            self._tail_end(watch, victims, tenant, "alloc")
         for i, key in enumerate(keys):
             if reserved:
                 slot = reserved.pop()
@@ -2487,6 +2637,7 @@ class PoolIndex:
             else:
                 break
             self.reuse.stored(key)
+            self._tail_seen(key, "store")
             chain = (tenant, conv or ~slot)
             self.reuse.episodes.begin(tenant, chain)
             if state is not None:
@@ -2579,6 +2730,7 @@ class PoolIndex:
             self.meter.event("blocked")
             return None
         taken = []
+        watch = self._tail_begin(victims)
         for reason, slot in victims:
             key = self.key[slot]
             self._evicted(reason, slot, tenant)
@@ -2587,6 +2739,7 @@ class PoolIndex:
                 self.free.pop()  # _retire put exactly this slot last
                 self.phase[slot], self.writer[slot] = RESERVED, rank
                 taken.append([key, slot])
+        self._tail_end(watch, victims, tenant, "evict")
         return taken
 
     def op_release(self, rank, slots):
@@ -2707,6 +2860,7 @@ class PoolIndex:
         """
         if drop_ready:
             self.reuse.reset()
+            self.tail_pending.clear()
             self.meter.advance()  # integrate the old arm's activity before forgetting it
             self.last_seen.clear()  # owners of a previous arm must not shrink the next one's floor
         for slot in list(self.rank_pins[rank]):
@@ -2908,6 +3062,8 @@ class PoolIndex:
             tail_groups=list(self.tail_groups),
             chunk_tokens=self.chunk_tokens,
             seq=self.seq,
+            tail_loss_hist=list(self.tail_hist),
+            tail_loss_edges=list(TAIL_LOSS_EDGES),
             **(
                 {}
                 if self.evict_age_s is None
@@ -3163,6 +3319,9 @@ class Server:
             return
         self._flush_deltas()
         self.index.refresh_evidence()
+        events, self.index.tail_events = self.index.tail_events, []
+        for kind, record in events:
+            print(f"SOM_POOL_TAIL{kind.upper()} {json.dumps(record, separators=(',', ':'))}", flush=True)
         now = self.clock()
         if self.subscribers and now - self.stats_at >= STATS_EVERY_S:
             self.stats_at = now
