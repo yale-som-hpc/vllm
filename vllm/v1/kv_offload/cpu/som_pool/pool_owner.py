@@ -500,6 +500,9 @@ EVIDENCE_FADE_OBS = (
 SELECT_CPU_SAMPLES = 1024  # pool selection times kept for the p99
 
 
+_NOTHING: frozenset[bytes] = frozenset()
+
+
 def _finite(v, lo: float, hi: float) -> bool:
     return type(v) in (int, float) and lo <= v <= hi  # NaN fails
 
@@ -658,6 +661,39 @@ def fair_log_factor(floor: float, used: float, k: float, clip: float) -> float:
     return k * clip * math.tanh(x / clip)
 
 
+def chain_density(
+    tenant: int,
+    listed: list[Chunk],
+    cost_ms: Callable[[Chunk], float],
+    span_ms: Callable[[int, int], float] | None,
+) -> dict[tuple[int, int], float]:
+    """(tenant, endpoint chunk id) -> ms per slot, for one chain's chunks (tail first): each
+    restore endpoint with the chunks under it down to the next endpoint (a segment)."""
+    dens: dict[tuple[int, int], float] = {}
+    if not listed[0].chain:  # unknown chain: one chunk, valued on its own
+        dens[tenant, listed[0].id] = cost_ms(listed[0]) / max(1, listed[0].slots)
+        return dens
+
+    def segment(members: list[Chunk], below: int) -> None:
+        """Price the segment `members` (endpoint first) whose next endpoint down ends at `below`."""
+        if not (members and members[0].tail):
+            return
+        end = members[0].pos
+        if span_ms is not None and 0 <= below < end:
+            cost = span_ms(below, end)
+        else:
+            cost = sum(map(cost_ms, members))
+        dens[tenant, members[0].id] = cost / max(1, sum(c.slots for c in members))
+
+    start = 0  # chunks go tail first: an endpoint opens its segment
+    for i, chunk in enumerate(listed):
+        if chunk.tail:
+            segment(listed[start:i], chunk.pos)
+            start = i
+    segment(listed[start:], 0)
+    return dens
+
+
 def select_victims_smooth(
     need: int,
     used: Mapping[int, int],
@@ -671,6 +707,7 @@ def select_victims_smooth(
     knobs: Mapping[str, float] = SMOOTH_DEFAULTS,
     span_ms: Callable[[int, int], float] | None = None,
     plan_cache: dict[int, tuple[dict, dict]] | None = None,
+    plan_builder: Callable[[int], tuple[dict, dict] | None] | None = None,
 ) -> list[tuple[str, Chunk, float]] | None:
     """pool_floor_mode smooth: after every chunk, the victim is the chain tail (chunks go tail
     first, so a chain never keeps blocks behind a hole) with the least
@@ -692,6 +729,8 @@ def select_victims_smooth(
     chunk lists per chain, tail first, and each endpoint's ms per slot). The caller owns validity:
     it drops an entry whenever anything chunks_of, cost_ms or span_ms read for that tenant has
     changed. A hit skips chunks_of and the pricing; the values (chain_p) are always recomputed.
+    plan_builder(tenant): on a first-listing miss, a (chains, density) built some cheaper way
+    that must equal what chunks_of and chain_density would give, or None to use them.
     Returns (reason, chunk, ln value before the factors) with reason over_share (the tenant holds more than its
     floor), under_share, or batch_cap (a batch chunk while batch holds more than its share):
     labels only, nothing is decided by them. Ties go to the older chain."""
@@ -728,43 +767,23 @@ def select_victims_smooth(
             (math.log(max(value, 1e-30)), age, seq, chain),
         )
 
-    def segment(
-        dens: dict[tuple[int, int], float], tenant: int, members: list[Chunk], below: int
-    ) -> None:
-        """Price the segment `members` (endpoint first) whose next endpoint down ends at `below`."""
-        if not (members and members[0].tail):
-            return
-        end = members[0].pos
-        if span_ms is not None and 0 <= below < end:
-            cost = span_ms(below, end)
-        else:
-            cost = sum(map(cost_ms, members))
-        dens[tenant, members[0].id] = cost / max(1, sum(c.slots for c in members))
-
     def listing(tenant: int, first: bool) -> tuple[dict, dict]:
         """The tenant's chunks by chain, and each endpoint's ms per slot (a cache hit on the
         first listing, when nothing is taken yet)."""
         if first and plan_cache is not None and tenant in plan_cache:
             return plan_cache[tenant]
-        lists: dict[object, list[Chunk]] = {}
-        for i, chunk in enumerate(chunks_of(tenant, False, taken)):
-            lists.setdefault(chunk.chain or ("own", tenant, i), []).append(chunk)
-        dens: dict[tuple[int, int], float] = {}
-        for listed in lists.values():
-            if not listed[0].chain:  # unknown chain: one chunk, valued on its own
-                dens[tenant, listed[0].id] = cost_ms(listed[0]) / max(
-                    1, listed[0].slots
-                )
-                continue
-            start = 0  # chunks go tail first: an endpoint opens its segment
-            for i, chunk in enumerate(listed):
-                if chunk.tail:
-                    segment(dens, tenant, listed[start:i], chunk.pos)
-                    start = i
-            segment(dens, tenant, listed[start:], 0)
+        built = plan_builder(tenant) if first and plan_builder is not None else None
+        if built is None:
+            lists: dict[object, list[Chunk]] = {}
+            for i, chunk in enumerate(chunks_of(tenant, False, taken)):
+                lists.setdefault(chunk.chain or ("own", tenant, i), []).append(chunk)
+            dens: dict[tuple[int, int], float] = {}
+            for listed in lists.values():
+                dens.update(chain_density(tenant, listed, cost_ms, span_ms))
+            built = lists, dens
         if first and plan_cache is not None:
-            plan_cache[tenant] = lists, dens
-        return lists, dens
+            plan_cache[tenant] = built
+        return built
 
     def refill(tenant: int, first: bool = False) -> bool:
         lists, dens = listing(tenant, first)
@@ -1763,10 +1782,20 @@ class PoolIndex:
         # Smooth selection caches each tenant's chunk listing (see _plan_valid): tenant_ver bumps
         # whenever a slot of the tenant changes in a way the listing reads.
         self.tenant_ver: Counter[int] = Counter()
+        # _chain_cache: per chain (tenant, conversation tag), its chunk listing; a change to the
+        # chain drops the entry. tenant_chains: the chains each tenant holds. linked: slots holding another piece of the same block under
+        # a different tenant or chain, whose chunks they are therefore part of.
+        self.tenant_chains: dict[int, set[int]] = {}
+        self.linked: dict[int, set[int]] = {}
+        self._group_suffix = [g.to_bytes(4, "big") for g in self.group_ids]
+        self._chain_cache: dict[tuple[int, int], tuple] = {}
         self._plans: dict[int, tuple[int, int | None, tuple[dict, dict], tuple]] = {}
         self._plan_basis: tuple | None = None
+        self._affected: set[tuple[int, int]] = set()
+        self._affected_tenants: set[int] = set()
+        self._protected: set[bytes] = set()
         self._truncated: dict[int, tuple[str, ...]] = {}
-        self._chain_latest: dict[tuple[int, int], tuple[int, float]] = {}
+        self._chain_latest: dict[tuple[int, int, int], tuple[int, float]] = {}
         self.value_scored = 0  # victim plans ranked by value
         self.value_reordered = (
             0  # of those, plans whose order differs from plain LRU order
@@ -1824,20 +1853,52 @@ class PoolIndex:
             raise RuntimeError("shared pool: slot no longer holds that block")
 
     def _dirty(self, slot: int) -> None:
-        """A slot changed in a way a chunk listing reads: its tenant's cached listing is stale,
-        and so is that of any tenant holding another copy of the same key (they share chunks)."""
-        ver = self.tenant_ver
-        ver[self.tenant[slot]] += 1
-        copies = self.by_key.get(self.key[slot])
-        if copies is not None and len(copies) > 1:
-            for copy in copies:
-                ver[self.tenant[copy]] += 1
+        """A slot changed in a way a chunk listing reads: the listing of its tenant and of its
+        chain is stale, and so is that of any slot it shares a block with (linked)."""
+        tenant = self.tenant[slot]
+        self.tenant_ver[tenant] += 1
+        self._chain_cache.pop((tenant, self.conv[slot]), None)
+        if self.linked and slot in self.linked:
+            for other in self.linked[slot]:
+                self.tenant_ver[self.tenant[other]] += 1
+                self._chain_cache.pop((self.tenant[other], self.conv[other]), None)
+
+    def _siblings(self, slot: int) -> list[int]:
+        """Other slots holding any group (or another copy) of this slot's block."""
+        stem = self.key[slot][:-4]
+        return [
+            other
+            for suffix in self._group_suffix
+            for other in self.by_key.get(stem + suffix, ())
+            if other != slot
+        ]
+
+    def _link(self, slot: int) -> None:
+        """Record the siblings that belong to another tenant or chain: a chunk spans them, so a
+        change to either side changes both listings."""
+        mine = self.tenant[slot], self.conv[slot]
+        for other in self._siblings(slot):
+            if (self.tenant[other], self.conv[other]) != mine:
+                self.linked.setdefault(slot, set()).add(other)
+                self.linked.setdefault(other, set()).add(slot)
+                self.tenant_ver[self.tenant[other]] += 1
+                self._chain_cache.pop((self.tenant[other], self.conv[other]), None)
+
+    def _unlink(self, slot: int) -> None:
+        for other in self.linked.pop(slot, ()):
+            self.tenant_ver[self.tenant[other]] += 1
+            self._chain_cache.pop((self.tenant[other], self.conv[other]), None)
+            peers = self.linked[other]
+            peers.discard(slot)
+            if not peers:
+                del self.linked[other]
 
     def _hash_in(self, slot: int, key: bytes) -> None:
         self.meter.advance()
         self.key[slot] = key
         self.by_key.setdefault(key, []).append(slot)
         self._dirty(slot)
+        self._link(slot)
         tenant, cls = self.tenant[slot], self.cls[slot]
         self.used[tenant] += 1
         self.class_used[cls] += 1
@@ -1848,6 +1909,7 @@ class PoolIndex:
         self.meter.advance()
         key = self.key[slot]
         self._dirty(slot)
+        self._unlink(slot)
         copies = self.by_key[key]
         copies.remove(slot)
         if not copies:
@@ -1901,6 +1963,7 @@ class PoolIndex:
             self.chains.setdefault((self.tenant[slot], self.conv[slot]), set()).add(
                 slot
             )
+            self.tenant_chains.setdefault(self.tenant[slot], set()).add(self.conv[slot])
         if not self.pins[slot]:
             self.nevict += 1
         self.version += 1
@@ -1921,7 +1984,7 @@ class PoolIndex:
             chain = self.chains[(tenant, self.conv[slot])]
             chain.discard(slot)
             if not chain:
-                del self.chains[(tenant, self.conv[slot])]
+                self._chain_gone(tenant, self.conv[slot])
         self._hash_out(slot)
         self.version += 1
         if not self.quiet and not self._ready_copy(key, slot):
@@ -1933,6 +1996,15 @@ class PoolIndex:
         else:
             self.nevict -= 1
             self._free(slot)
+
+    def _chain_gone(self, tenant: int, conv: int) -> None:
+        """The last READY slot of a chain left it."""
+        del self.chains[(tenant, conv)]
+        mine = self.tenant_chains[tenant]
+        mine.discard(conv)
+        if not mine:
+            del self.tenant_chains[tenant]
+        self._chain_cache.pop((tenant, conv), None)
 
     def _pin(self, rank: int, slot: int) -> None:
         self._dirty(slot)
@@ -1982,13 +2054,17 @@ class PoolIndex:
         that several conversations share belongs to whichever used it last)."""
         tenant, old = self.tenant[slot], self.conv[slot]
         self._dirty(slot)
+        self._unlink(slot)
         if old:
             chain = self.chains[(tenant, old)]
             chain.discard(slot)
             if not chain:
-                del self.chains[(tenant, old)]
+                self._chain_gone(tenant, old)
         self.conv[slot] = conv
         self.chains.setdefault((tenant, conv), set()).add(slot)
+        self.tenant_chains.setdefault(tenant, set()).add(conv)
+        self._dirty(slot)
+        self._link(slot)
         self._emit("retag", slot, self.key[slot])
 
     def _own_write(self, rank: int, slot: int, key: bytes, gen: int) -> None:
@@ -2213,34 +2289,158 @@ class PoolIndex:
     def _plan_cache(
         self, protected: set[bytes], requester: int, conv: int
     ) -> dict[int, tuple[dict, dict]]:
-        """The still-valid cached listings (tenant -> (chains, density)). A listing also reads
-        the protected set, the cost model and, for the requester, its conversation (the chain
-        being written); a change of any of those but the last drops them all."""
-        basis = (
-            frozenset(protected),
-            tuple(sorted(self.recompute_cost.items())),
-            self.chunk_tokens,
-        )
+        """The still-valid cached listings (tenant -> (chains, density)).
+
+        Cached listings are built without a protected set. The protected keys that name a slot
+        make the chains of those slots (and of any slot sharing their block) affected: a tenant
+        holding one is listed afresh this call, its unaffected chains still from the chain cache,
+        and is not stored. A listing also reads the cost model (a change drops all of them) and,
+        for the requester, its conversation (the chain being written)."""
+        basis = (tuple(sorted(self.recompute_cost.items())), self.chunk_tokens)
         if basis != self._plan_basis:
             self._plans.clear()
+            self._chain_cache.clear()
             self._plan_basis = basis
+        affected: set[tuple[int, int]] = set()
+        for key in protected:
+            for slot in self.by_key.get(key, ()):
+                affected.add((self.tenant[slot], self.conv[slot]))
+                for other in self.linked.get(slot, ()):
+                    affected.add((self.tenant[other], self.conv[other]))
+        self._affected = affected
+        self._affected_tenants = {tenant for tenant, _ in affected}
         valid: dict[int, tuple[dict, dict]] = {}
         for tenant, (ver, wconv, plan, truncated) in list(self._plans.items()):
             if ver != self.tenant_ver[tenant] or wconv != (
                 conv if tenant == requester else None
             ):
                 del self._plans[tenant]
-            elif self.used.get(tenant, 0) > 0:
+            elif self.used.get(tenant, 0) > 0 and tenant not in self._affected_tenants:
                 valid[tenant] = plan
                 for name in truncated:
                     self.counts[name] += 1
         return valid
 
+    def _chain_entry(
+        self,
+        tenant: int,
+        conv: int,
+        protected: set[bytes],
+        writing_here: bool,
+        cost_ms: Callable[[Chunk], float],
+        span_ms: Callable[[int, int], float],
+    ) -> tuple:
+        """(writing_here, chunks, density, newest used_at, oldest stamp, entangled) of one chain:
+        what _chunks_of yields for it alone, tail first. entangled: a chunk of it holds a slot
+        of another chain, so the chains are not independent and the tenant is listed whole.
+        Cached unless the chain is affected by the protected set."""
+        key = tenant, conv
+        affected = key in self._affected
+        entry = None if affected else self._chain_cache.get(key)
+        if entry is not None and entry[0] == writing_here:
+            return entry
+        slots = self.chains[key]
+        members = sorted(slots, key=lambda s: (-self.pos[s], self.stamp[s]))
+        ceiling = self._write_ceiling(tenant, conv, key if writing_here else (0, 0))
+        oldest = min(self.stamp[s] for s in slots)
+        blocked = entangled = False
+        done: set[int] = set()
+        chunks: list[Chunk] = []
+        newest = 0.0
+        for member in members:
+            if member in done:
+                continue
+            pieces = self._evictable_pieces(member, protected if affected else _NOTHING)
+            if blocked or pieces is None or self.pos[member] <= ceiling:
+                blocked = True
+                continue
+            if not done.isdisjoint(pieces):
+                continue
+            done.update(pieces)
+            if not entangled:
+                entangled = any(
+                    self.conv[p] != conv or self.tenant[p] != tenant for p in pieces
+                )
+            chunks.append(self._chunk(pieces, oldest))
+            newest = max(newest, *(self.used_at[p] for p in pieces))
+        dens = chain_density(tenant, chunks, cost_ms, span_ms) if chunks else {}
+        entry = writing_here, chunks, dens, newest, oldest, entangled
+        if not affected:
+            self._chain_cache[key] = entry
+        return entry
+
+    def _build_plan(
+        self,
+        tenant: int,
+        requester: int,
+        conv: int,
+        cost_ms: Callable[[Chunk], float],
+        span_ms: Callable[[int, int], float],
+    ) -> tuple[dict, dict] | None:
+        """The tenant's first listing from per-chain entries, with _chunks_of's window and limit
+        applied across them in its order (chains by their oldest slot). None when the tenant
+        holds a slot with no conversation tag or chains that share chunks: _chunks_of lists
+        those whole."""
+        convs = self.tenant_chains.get(tenant)
+        if not convs:
+            return None
+        if len(self.tenant_lru.get(tenant, ())) != sum(
+            len(self.chains[tenant, c]) for c in convs
+        ):
+            return None  # slots with no conversation tag
+        entries = []
+        for c in convs:
+            entry = self._chain_entry(
+                tenant, c, self._protected, (tenant, c) == (requester, conv), cost_ms, span_ms
+            )
+            if entry[5]:
+                return None
+            entries.append((entry[4], c, entry))
+        entries.sort(key=lambda item: item[0])
+        lists: dict[object, list[Chunk]] = {}
+        dens: dict[tuple[int, int], float] = {}
+        ver = self.tenant_ver[tenant]
+        scanned = yielded = total = 0
+        why = ""
+        for i, (_, c, entry) in enumerate(entries):
+            scanned += 1
+            chunks = entry[1]
+            if chunks:
+                kept = chunks[: max(0, EVICT_VALUE_CHUNKS - total)]  # the limit is hard
+                if kept:
+                    lists[c] = kept
+                    if len(kept) == len(chunks):
+                        dens.update(entry[2])
+                        newest = entry[3]
+                    else:
+                        dens.update(chain_density(tenant, kept, cost_ms, span_ms))
+                        newest = max(self.used_at[p] for k in kept for p in k.members)
+                    self._chain_latest[tenant, kept[0].id, len(kept)] = ver, newest
+                    yielded += 1
+                    total += len(kept)
+            if (
+                yielded >= EVICT_VALUE_CHAINS
+                or scanned >= CHAIN_SCAN
+                or total >= EVICT_VALUE_CHUNKS
+            ):
+                if i + 1 < len(entries):  # chains were left unconsidered
+                    why = (
+                        "window"
+                        if yielded >= EVICT_VALUE_CHAINS
+                        else "scan"
+                        if scanned >= CHAIN_SCAN
+                        else "limit"
+                    )
+                    self.counts["chain_truncated_" + why] += 1
+                break
+        self._truncated[tenant] = ("chain_truncated_" + why,) if why else ()
+        return lists, dens
+
     def _plans_keep(
         self, plan_cache: dict[int, tuple[dict, dict]], requester: int, conv: int
     ) -> None:
         for tenant, plan in plan_cache.items():
-            if tenant not in self._plans:
+            if tenant not in self._plans and tenant not in self._affected_tenants:
                 self._plans[tenant] = (
                     self.tenant_ver[tenant],
                     conv if tenant == requester else None,
@@ -2291,16 +2491,23 @@ class PoolIndex:
                 )
             # the chain's newest touch over all its chunks (min of the chunks' ages)
             ver = self.tenant_ver[tenant]
-            memo = self._chain_latest.get((tenant, first.id))
+            # (a chain's chunks, at one version, are a prefix of the same tail-first order: the
+            # count says how far the request's blocked-below-a-write cut reaches)
+            memo = self._chain_latest.get((tenant, first.id, len(chunks)))
             if memo is None or memo[0] != ver:
                 newest = max(self.used_at[s] for c in chunks for s in c.members)
-                memo = self._chain_latest[tenant, first.id] = (ver, newest)
+                if len(self._chain_latest) > 8 * self.slots:
+                    self._chain_latest.clear()
+                memo = self._chain_latest[tenant, first.id, len(chunks)] = (ver, newest)
             return curves[tenant, state](max(0.0, now - memo[1]))
 
         tokens = float(self.chunk_tokens or 1)
         started = time.perf_counter()
         plan_cache = self._plan_cache(protected, requester, conv)
+        self._protected = protected
         hits = len(plan_cache)
+        cost_ms = lambda c: recompute_ms(self.recompute_cost, c.pos, tokens)  # noqa: E731
+        span_ms = lambda a, b: recompute_ms(self.recompute_cost, b, float(b - a))  # noqa: E731
         chosen = select_victims_smooth(
             n,
             self.used,
@@ -2311,11 +2518,12 @@ class PoolIndex:
                 tenant, batch_only, taken, protected, (requester, conv)
             ),
             chain_p,
-            lambda c: recompute_ms(self.recompute_cost, c.pos, tokens),
+            cost_ms,
             partial,
             self.smooth,
-            lambda a, b: recompute_ms(self.recompute_cost, b, float(b - a)),
+            span_ms,
             plan_cache,
+            lambda tenant: self._build_plan(tenant, requester, conv, cost_ms, span_ms),
         )
         self._plans_keep(plan_cache, requester, conv)
         elapsed = time.perf_counter() - started
