@@ -3629,6 +3629,53 @@ class Server:
         return dict(epoch=self.epoch, slots=self.index.slots)
 
 
+SLOW_CALL_S = 0.05  # a call slower than this is counted and named (PoolClient.call)
+SLOW_PRINT_S = 1.0  # at most one SOM_POOL_SLOW line per this many seconds
+LATENCY_BASE_S = 16e-6
+LATENCY_BUCKETS = 24  # base * 2**i up to about two minutes
+
+
+class CallLatency:
+    """Count, total, max and power-of-two buckets of one op's call times."""
+
+    __slots__ = ("n", "total", "max", "buckets")
+
+    def __init__(self):
+        self.n = 0
+        self.total = self.max = 0.0
+        self.buckets = [0] * LATENCY_BUCKETS
+
+    def add(self, seconds: float) -> None:
+        self.n += 1
+        self.total += seconds
+        self.max = max(self.max, seconds)
+        index = (
+            0
+            if seconds <= LATENCY_BASE_S
+            else min(LATENCY_BUCKETS - 1, math.ceil(math.log2(seconds / LATENCY_BASE_S)))
+        )
+        self.buckets[index] += 1
+
+    def quantile(self, q: float) -> float:
+        """The upper edge of the bucket holding the q-th call, at most the max."""
+        rank = max(1, math.ceil(q * self.n))
+        seen = 0
+        for index, count in enumerate(self.buckets):
+            seen += count
+            if seen >= rank:
+                return min(LATENCY_BASE_S * 2.0**index, self.max)
+        return self.max
+
+    def summary(self) -> dict:
+        ms = 1e3
+        return dict(
+            n=self.n,
+            p50_ms=round(self.quantile(0.5) * ms, 3),
+            p99_ms=round(self.quantile(0.99) * ms, 3),
+            max_ms=round(self.max * ms, 3),
+        )
+
+
 class PoolClient:
     """One connection to the owner. Not thread-safe: the scheduler is one thread."""
 
@@ -3652,6 +3699,13 @@ class PoolClient:
         self.lost = False
         self.free_slots = self.evictable_slots = 0
         self.calls = 0
+        self.clock = time.monotonic
+        # Call time by op name (a batch is its ops joined with "+"), since the last
+        # take_latency(); slow calls (over SLOW_CALL_S) are counted since the start.
+        self.latency: dict[str, CallLatency] = {}
+        self.slow_calls = 0
+        self.slow_recent: list[list] = []  # [op, ms], the last few
+        self._slow_printed = -SLOW_PRINT_S
         ids = None if group_ids is None else list(group_ids)
         (self.info,) = self.call(
             [
@@ -3674,6 +3728,7 @@ class PoolClient:
         if self.lost:
             raise OwnerLost("shared pool owner is gone; it is not restartable")
         body = _encode(list(ops))
+        started = self.clock()
         try:
             self.sock.sendall(FRAME.pack(len(body)) + body)
             reply = self._frame()
@@ -3682,12 +3737,41 @@ class PoolClient:
         if reply is None:
             self.lost = True
             raise OwnerLost("shared pool owner closed the connection")
+        self._time_call(ops, started)
         results, self.free_slots, self.evictable_slots = reply
         self.calls += 1
         for result in results:
             if isinstance(result, dict) and "err" in result:
                 raise RuntimeError("shared pool owner: " + result["err"])
         return results
+
+    def _time_call(self, ops, started: float) -> None:
+        now = self.clock()
+        elapsed = now - started
+        name = "+".join(str(op[0]) for op in ops)
+        stats = self.latency.get(name)
+        if stats is None:
+            stats = self.latency[name] = CallLatency()
+        stats.add(elapsed)
+        if elapsed > SLOW_CALL_S:
+            self.slow_calls += 1
+            self.slow_recent = [
+                *self.slow_recent[-15:],
+                [name, round(elapsed * 1e3, 1)],
+            ]
+            if now - self._slow_printed >= SLOW_PRINT_S:
+                self._slow_printed = now
+                print(
+                    f"SOM_POOL_SLOW op={name} ms={elapsed * 1e3:.1f} "
+                    f"rank={self.rank} slow_calls={self.slow_calls}",
+                    flush=True,
+                )
+
+    def take_latency(self) -> dict[str, dict]:
+        """Per-op n, p50_ms, p99_ms, max_ms since the last call; starts a new window."""
+        report = {name: stats.summary() for name, stats in self.latency.items()}
+        self.latency = {}
+        return report
 
     def _frame(self):
         head = self._read(4)
