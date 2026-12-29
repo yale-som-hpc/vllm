@@ -47,6 +47,7 @@ import socket
 import stat
 import struct
 import sys
+import random
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -2247,6 +2248,26 @@ class PoolIndex:
                     self._truncated.pop(tenant, ()),
                 )
 
+    def _log_select_timing(
+        self, elapsed, plan_cache, hits, n, requester, conv, partial, chosen
+    ) -> None:
+        """One SOM_POOL_TIMING line: candidates are the chunks listed across tenants (cached or
+        built), tenants_scanned those tenants, tenants_cached the ones answered from the cache.
+        mono_ns is time.monotonic_ns() at the end, the clock of the step log's *_ns fields."""
+        candidates = sum(
+            len(listed) for lists, _ in plan_cache.values() for listed in lists.values()
+        )
+        print(
+            "SOM_POOL_TIMING side=owner op=select "
+            f"ms={elapsed * 1e3:.3f} slots_requested={n} "
+            f"slots_chosen={0 if chosen is None else sum(c.slots for _, c, _ in chosen)} "
+            f"candidates={candidates} tenants_scanned={len(plan_cache)} "
+            f"tenants_cached={hits} tenants_holding={len(self.used)} "
+            f"requester={requester} conv={conv} partial={int(partial)} "
+            f"mode=smooth seq={self.seq} mono_ns={time.monotonic_ns()}",
+            flush=True,
+        )
+
     def _victims_smooth(
         self,
         n: int,
@@ -2279,6 +2300,7 @@ class PoolIndex:
         tokens = float(self.chunk_tokens or 1)
         started = time.perf_counter()
         plan_cache = self._plan_cache(protected, requester, conv)
+        hits = len(plan_cache)
         chosen = select_victims_smooth(
             n,
             self.used,
@@ -2296,7 +2318,12 @@ class PoolIndex:
             plan_cache,
         )
         self._plans_keep(plan_cache, requester, conv)
-        self.select_ms.append((time.perf_counter() - started) * 1000.0)
+        elapsed = time.perf_counter() - started
+        self.select_ms.append(elapsed * 1000.0)
+        if POOL_TIMING_SAMPLE and timing_sampled():
+            self._log_select_timing(
+                elapsed, plan_cache, hits, n, requester, conv, partial, chosen
+            )
         if chosen is None:
             return None
         victims: list[tuple[str, int]] = []
@@ -3741,6 +3768,20 @@ class Server:
         return dict(epoch=self.epoch, slots=self.index.slots)
 
 
+# SOM_POOL_TIMING_SAMPLE=<fraction>: log that share of owner victim selections and client
+# evict/alloc calls whatever their duration (SOM_POOL_TIMING lines), so latency below the slow
+# threshold shows too. 0 (default): off, and the hot paths pay one float test.
+POOL_TIMING_SAMPLE = float(os.environ.get("SOM_POOL_TIMING_SAMPLE") or 0)
+# (rank, epoch, it) of the scheduler step now being built, set by the scheduler while sampling is
+# on; `it` is the step_log row the step's calls belong to (when it schedules any token).
+timing_step: tuple[int, int, int] | None = None
+
+
+def timing_sampled(fraction: float | None = None) -> bool:
+    fraction = POOL_TIMING_SAMPLE if fraction is None else fraction
+    return fraction > 0 and (fraction >= 1 or random.random() < fraction)
+
+
 SLOW_CALL_S = 0.05  # a call slower than this is counted and named (PoolClient.call)
 SLOW_PRINT_S = 1.0  # at most one SOM_POOL_SLOW line per this many seconds
 LATENCY_BASE_S = 16e-6
@@ -3850,6 +3891,8 @@ class PoolClient:
             self.lost = True
             raise OwnerLost("shared pool owner closed the connection")
         self._time_call(ops, started)
+        if POOL_TIMING_SAMPLE and timing_sampled():
+            self._log_call_timing(ops, started)
         results, self.free_slots, self.evictable_slots = reply
         self.calls += 1
         for result in results:
@@ -3878,6 +3921,31 @@ class PoolClient:
                     f"rank={self.rank} slow_calls={self.slow_calls}",
                     flush=True,
                 )
+
+    def _log_call_timing(self, ops, started: float) -> None:
+        """A sampled evict/alloc call: ms is the whole round trip (send, owner, reply). tenant and
+        conv are the request's owner tag; rank/epoch/it name the scheduler step (timing_step);
+        mono_ns is the end of the call on the step log's clock."""
+        for op in ops:
+            name = str(op[0])
+            if name not in ("evict", "alloc"):
+                continue
+            wanted = op[1] if name == "evict" else len(op[1])
+            owner = op[3] if name == "evict" else op[4]
+            tenant, conv = (
+                (owner[0], owner[2])
+                if isinstance(owner, (list, tuple)) and len(owner) >= 3
+                else (-1, -1)
+            )
+            step = timing_step or (self.rank, -1, -1)
+            print(
+                f"SOM_POOL_TIMING side=client op={name} batch={'+'.join(str(o[0]) for o in ops)} "
+                f"ms={(self.clock() - started) * 1e3:.3f} "
+                f"wanted={wanted} tenant={tenant} conv={conv} "
+                f"rank={step[0]} epoch={step[1]} it={step[2]} "
+                f"mono_ns={time.monotonic_ns()}",
+                flush=True,
+            )
 
     def take_latency(self) -> dict[str, dict]:
         """Per-op n, p50_ms, p99_ms, max_ms since the last call; starts a new window."""

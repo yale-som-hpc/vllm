@@ -158,6 +158,9 @@ class Scheduler(SchedulerInterface):
         self.collect_stats = collect_stats
         # SOM_STEP_LOG=<path>: passive step and request rows (metrics/step_log.py).
         self.step_log = StepLog.from_env()
+        # SOM_POOL_TIMING_SAMPLE=<fraction>: log that share of steps' pool calls and connector
+        # metadata builds below the SOM_POOL_SLOW threshold (som_pool/pool_owner.py). 0: off.
+        self.pool_timing_sample = float(os.environ.get("SOM_POOL_TIMING_SAMPLE") or 0)
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
             self.observability_config.per_request_spec_decode_metrics
@@ -1044,6 +1047,13 @@ class Scheduler(SchedulerInterface):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         step_start_ns = time.monotonic_ns() if self.step_log is not None else 0
         self.current_step += 1
+        timing_step = None
+        if self.pool_timing_sample > 0 and self.step_log is not None:
+            from vllm.v1.kv_offload.cpu.som_pool import pool_owner as som_pool_timing
+
+            # Name this step (its row's it) for the pool client's sampled call timings.
+            timing_step = (self.step_log.rank, self.step_log.epoch, self.step_log.iteration)
+            som_pool_timing.timing_step = timing_step
         if self.policy_file is not None:
             self._poll_engine_policy()
         # NOTE(woosuk) on the scheduling algorithm:
@@ -2713,7 +2723,25 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             if self.kv_checksum is not None:
                 self.kv_checksum.on_scheduled(scheduler_output, self.requests)
-            meta = self._build_kv_connector_meta(self.connector, scheduler_output)
+            if timing_step is not None and som_pool_timing.timing_sampled(
+                self.pool_timing_sample
+            ):
+                build_start_ns = time.monotonic_ns()
+                meta = self._build_kv_connector_meta(self.connector, scheduler_output)
+                build_end_ns = time.monotonic_ns()
+                # A step that scheduled no tokens writes no row, so no step_log `it` joins it.
+                print(
+                    "SOM_POOL_TIMING side=sched op=build_kv_connector_meta "
+                    f"ms={(build_end_ns - build_start_ns) / 1e6:.3f} "
+                    f"rank={timing_step[0]} epoch={timing_step[1]} it={timing_step[2]} "
+                    f"start_mono_ns={build_start_ns} end_mono_ns={build_end_ns} "
+                    f"since_step_start_ms={(build_start_ns - step_start_ns) / 1e6:.3f} "
+                    f"reqs={len(scheduler_output.num_scheduled_tokens)} "
+                    f"tokens={scheduler_output.total_num_scheduled_tokens}",
+                    flush=True,
+                )
+            else:
+                meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
         if self.aux_output_connector is not None:
