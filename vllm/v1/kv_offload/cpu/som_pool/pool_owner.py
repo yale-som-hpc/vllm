@@ -34,7 +34,6 @@ so a second `serve` on the same directory refuses and a client never reconnects.
 """
 
 import bisect
-import heapq
 import ctypes
 import json
 import math
@@ -81,8 +80,7 @@ PIN_CAP_MIN_SLOTS = 64
 HOLDER_SHARE = (
     0.5  # of a tenant's share of the lease cap that the gateway's holds may use
 )
-FLOOR_MODES = ("window", "p_return", "smooth")
-HOLDER_OPS = ("lease_many", "unlease", "set_no_floor", "set_policy", "set_state")
+HOLDER_OPS = ("lease_many", "unlease", "set_no_floor", "set_policy")
 NO_WRITE = -2  # below every end token, -1 (unknown) included
 PIN_REFUSED = (
     -2
@@ -150,9 +148,6 @@ class Chunk:
     stamp: int = 0  # recency stamp of its oldest piece (smaller = older)
     # stamp of the chain's oldest block (pool_share off compares it); None: use stamp
     chain_stamp: int | None = None
-    # A restore can end here: the chunk holds every group, tail groups included (always true for
-    # a model with no tail groups). Chunks above a chain's highest such chunk can never be restored.
-    tail: bool = True
 
     @property
     def members(self) -> tuple[int, ...]:
@@ -183,7 +178,6 @@ def pick_tenant(
     exhausted: Collection[tuple[int, bool]] = (),
     no_floor: Collection[int] = (),
     min_tenants: int = MIN_SHARE_TENANTS,
-    weight: Mapping[int, float] | None = None,
 ) -> Pick | None:
     """Whose chunk to evict next.
 
@@ -201,14 +195,8 @@ def pick_tenant(
        not take from a tenant at or under its floor, so with no chunk of its own to give
        the answer is None and the caller stores less.
 
-    weight (pool_floor_mode p_return): tenant -> estimated chance it returns, 0..1, replacing
-    `active`. N_active becomes the sum of the weights and a tenant's floor F x its weight, so
-    the floor shrinks smoothly as a tenant idles; under one slot it is no floor at all.
     """
-    if weight is None:
-        floor = share_floor(capacity, len(active), min_tenants)
-    else:
-        floor = max(1.0, capacity / max(sum(weight.values()), min_tenants))
+    floor = share_floor(capacity, len(active), min_tenants)
 
     def open_for(tenant: int, batch_only: bool) -> bool:
         return (tenant, batch_only) not in exhausted
@@ -226,11 +214,6 @@ def pick_tenant(
         return None
 
     def over(tenant: int) -> float:
-        if weight is not None:
-            own = floor * weight.get(tenant, 0.0)
-            if tenant in no_floor or own < 1:
-                return float("inf")
-            return used[tenant] / own
         if tenant in no_floor or tenant not in active:
             return float("inf")
         return used[tenant] / floor
@@ -325,7 +308,6 @@ def select_victims(
     order: Callable[[Iterable[Chunk]], list[Chunk]] = order_chunks,
     share: bool = True,
     min_tenants: int = MIN_SHARE_TENANTS,
-    weight: Mapping[int, float] | None = None,
 ) -> list[tuple[str, Chunk]] | None:
     """Chunks to evict, with the rule that chose each, until at least `need` slots are freed.
     `order` ranks the chosen tenant's chunks (order_chunks, or the evict_value order).
@@ -355,7 +337,6 @@ def select_victims(
             exhausted,
             no_floor,
             min_tenants,
-            weight,
         )
         if pick is None:
             break
@@ -424,434 +405,11 @@ def select_oldest(
     return chosen if freed >= need or partial else None
 
 
-# --- pool_floor_mode smooth: a fitted return curve, a recompute-cost model, smooth fairness ---
-
-# fit_return_curve.py output on the production inter-arrival aggregates (return_curve.json); the
-# pool_return_curve policy key or SOM_POOL_RETURN_CURVE replaces it.
-DEFAULT_RETURN_CURVE = dict(
-    horizon_s=3600.0,
-    cure=0.0,
-    components=[[0.599325, -1.600674, 1.499931], [0.400675, 8.143206, 1.084923]],
-)
-# GPU-ms to recompute: price_default.json gpu_ms.prefill_tokens per token and gpu_ms.pairs per
-# (token, earlier token) pair, read from there when that file sits beside this one.
-DEFAULT_RECOMPUTE_COST = dict(token_ms=0.021342, pair_ms=3.648e-8)
-def fair_k_from_R(R: float, clip: float) -> float:
-    """fair_k that makes a tenant holding 2F (F its floor, large) worth 1/R of one holding F:
-    the log factor k clip tanh(x / clip) moves by k clip tanh(1 / clip) between x = 0 and x = -1."""
-    return math.log(R) / (clip * math.tanh(1.0 / clip))
-
-
-def fair_R_from_k(k: float, clip: float) -> float:
-    return math.exp(k * clip * math.tanh(1.0 / clip))
-
-
-# Chain state labels the gateway attaches to a chain (see ReuseHistory.set_state): the optional
-# fourth element of the owner, [tenant, class, conversation tag, state] with state an index into
-# STATES, and the holder op set_state at a response's end. An owner of three elements carries no
-# state: the chain keeps the one it has (DEFAULT_STATE when new). pool_return_curve holds one
-# prior curve per state.
-STATES = ("tool_pending", "interactive", "length", "aborted", "batch")
-DEFAULT_STATE = "interactive"
-
-SMOOTH_DEFAULTS = dict(
-    # PROVISIONAL (a guess, not fitted): the value ratio that compensates a tenant for holding 2F
-    # instead of F. fair_k is derived from it and the clip; a live fair_k alone (compatibility)
-    # sets k directly and derives R, and R wins when both are given.
-    fair_R=8.0,
-    fair_k=fair_k_from_R(8.0, 6.0),  # strength of the below-floor protection (exp(k x))
-    fair_clip=6.0,  # x is clip * tanh(x / clip): protection saturates, it never steps
-    batch_k=1.0,  # a batch chunk's value is scaled by exp(-batch_k * batch_slots / (BATCH_CAP C))
-    bandwidth_log=0.6,  # kernel width, in ln(age), of the evidence around an idle age
-    pseudo_pool=8.0,  # chains' worth of at-risk time the prior is worth against the pooled evidence
-    pseudo_tenant=4.0,  # the same for the pooled estimate against a tenant's own
-    learn=True,  # false: prior-only (evidence is still gathered and reported, not used)
-    refresh_s=1.0,  # evidence tables are rebuilt at most this often (0: on every read)
-)
 EVICT_REASON_COUNTS = tuple(
     "evict_" + r
     for r in ("batch_cap", "over_share", "under_share", "lru", "global_lru")
 )
-SMOOTH_RANGES = dict(
-    fair_R=(1.0, 1e12),
-    fair_k=(0.0, 50.0),
-    fair_clip=(0.5, 50.0),
-    batch_k=(0.0, 50.0),
-    bandwidth_log=(0.05, 5.0),
-    pseudo_pool=(0.0, 1e4),
-    pseudo_tenant=(0.0, 1e4),
-    refresh_s=(0.0, 3600.0),
-)
-EVIDENCE_LO_LN, EVIDENCE_HI_LN, EVIDENCE_STEP_LN = 0.0, math.log(86400.0), 0.25
-EVIDENCE_BINS = int((EVIDENCE_HI_LN - EVIDENCE_LO_LN) / EVIDENCE_STEP_LN) + 1
-# Bin j covers idle ages [LO[j], HI[j]): the ln-age grid points are the bin centres; the first bin
-# starts at 0 and the last one has no end (its prior increment is taken to the grid's next edge).
-EVIDENCE_LO = [0.0] + [
-    math.exp(EVIDENCE_LO_LN + (j - 0.5) * EVIDENCE_STEP_LN)
-    for j in range(1, EVIDENCE_BINS)
-]
-EVIDENCE_HI = EVIDENCE_LO[1:] + [math.inf]
-EVIDENCE_HI_PRIOR = EVIDENCE_LO[1:] + [
-    math.exp(EVIDENCE_LO_LN + (EVIDENCE_BINS - 0.5) * EVIDENCE_STEP_LN)
-]
-EVIDENCE_FADE_OBS = (
-    4000.0  # a count's weight halves-ish after this many newer closed episodes
-)
 SELECT_CPU_SAMPLES = 1024  # pool selection times kept for the p99
-
-
-_NOTHING: frozenset[bytes] = frozenset()
-
-
-def _finite(v, lo: float, hi: float) -> bool:
-    return type(v) in (int, float) and lo <= v <= hi  # NaN fails
-
-
-class ReturnCurve:
-    """Prior chance a chain idle `age` seconds is asked for within `horizon_s`:
-
-        S(a) = cure + (1 - cure) * sum_k w_k Q((ln a - mu_k) / sigma_k)     (Q: normal survival)
-        P(a) = (S(a) - S(a + H)) / S(a)
-
-    S is the survival function of inter-turn gaps (fit_return_curve.py, right-censored); a
-    smooth function of a, with no bucket and no threshold."""
-
-    def __init__(
-        self,
-        horizon_s: float,
-        cure: float,
-        components: list[tuple[float, float, float]],
-    ):
-        self.horizon_s, self.cure = horizon_s, cure
-        total = sum(w for w, _, _ in components)
-        self.components = [(w / total, mu, sigma) for w, mu, sigma in components]
-
-    @staticmethod
-    def parse(params) -> "ReturnCurve | None":
-        """None unless every field is valid (the live knob ignores a malformed curve)."""
-        if not isinstance(params, dict):
-            return None
-        comps = params.get("components")
-        horizon, cure = params.get("horizon_s"), params.get("cure", 0.0)
-        if not (_finite(horizon, 1, 1e6) and _finite(cure, 0.0, 0.99)):
-            return None
-        if not (isinstance(comps, (list, tuple)) and 1 <= len(comps) <= 4):
-            return None
-        out = []
-        for comp in comps:
-            if not (isinstance(comp, (list, tuple)) and len(comp) == 3):
-                return None
-            w, mu, sigma = comp
-            if not (
-                _finite(w, 1e-9, 1e9)
-                and _finite(mu, -20, 30)
-                and _finite(sigma, 0.05, 10)
-            ):
-                return None
-            out.append((float(w), float(mu), float(sigma)))
-        return ReturnCurve(float(horizon), float(cure), out)
-
-    def params(self) -> dict:
-        return dict(
-            horizon_s=self.horizon_s,
-            cure=self.cure,
-            components=[list(c) for c in self.components],
-        )
-
-    def survival(self, age: float) -> float:
-        x = math.log(max(age, 1e-9))
-        tail = sum(
-            w * 0.5 * math.erfc((x - mu) / (sigma * math.sqrt(2)))
-            for w, mu, sigma in self.components
-        )
-        return self.cure + (1 - self.cure) * tail
-
-    def p(self, age: float) -> float:
-        age = max(
-            REUSE_MIN_AGE_S, age
-        )  # touches within one request of each other are no gap
-        s0 = self.survival(age)
-        if s0 < 1e-300:
-            return 0.0
-        return min(1.0, max(0.0, (s0 - self.survival(age + self.horizon_s)) / s0))
-
-
-    def grid(self) -> "PriorGrid":
-        """The prior on the evidence grid, built once (a curve never changes after parse)."""
-        grid = getattr(self, "_grid", None)
-        if grid is None:
-            grid = self._grid = PriorGrid(self)
-        return grid
-
-
-def ln_survival(curve: ReturnCurve, age: float) -> float:
-    return math.log(max(curve.survival(age), 1e-300))
-
-
-class PriorGrid:
-    """What the return curve says per evidence bin: ln S at the bin start, the hazard it
-    integrates over the bin (h0 = ln S(lo) - ln S(hi)), the bin's width, and h0 / width."""
-
-    def __init__(self, curve: ReturnCurve):
-        self.ln_s_lo = [ln_survival(curve, lo) for lo in EVIDENCE_LO]
-        ln_s_hi = [ln_survival(curve, hi) for hi in EVIDENCE_HI_PRIOR]
-        self.h0 = [max(0.0, a - b) for a, b in zip(self.ln_s_lo, ln_s_hi)]
-        self.width = [hi - lo for lo, hi in zip(EVIDENCE_LO, EVIDENCE_HI_PRIOR)]
-        self.rate = [h / w for h, w in zip(self.h0, self.width)]
-
-
-def load_return_curve(path: str | None) -> ReturnCurve:
-    """SOM_POOL_RETURN_CURVE (a fit_return_curve.py JSON), else the built-in fit."""
-    if path:
-        try:
-            curve = ReturnCurve.parse(json.loads(Path(path).read_text()))
-        except (OSError, ValueError):
-            curve = None
-        if curve is not None:
-            return curve
-    return ReturnCurve.parse(DEFAULT_RETURN_CURVE)
-
-
-def load_recompute_cost() -> dict:
-    cost = dict(DEFAULT_RECOMPUTE_COST)
-    try:
-        gpu = json.loads(
-            (Path(__file__).resolve().parent / "price_default.json").read_text()
-        )["gpu_ms"]
-        cost = dict(token_ms=float(gpu["prefill_tokens"]), pair_ms=float(gpu["pairs"]))
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return cost
-
-
-def recompute_ms(cost: Mapping[str, float], end_token: int, tokens: float) -> float:
-    """GPU-ms to prefill `tokens` tokens that end at `end_token`: a per-token term plus attention
-    over everything before (pairs: sum of the positions, so a chunk deep in a long prefix costs
-    more than the same chunk near the start). end_token < 0 (unknown): near the start."""
-    end = float(end_token) if end_token >= 0 else tokens
-    start = max(0.0, end - tokens)
-    pairs = (end * end - start * start) / 2
-    return cost["token_ms"] * tokens + cost["pair_ms"] * pairs
-
-
-def soft_max_tenants(n_eff: float, n0: float) -> float:
-    """max(N_eff, n0), smoothed: N + n0 exp(-N / n0). Strictly increasing and convex, equal to
-    n0 at N = 0, and within 1% of N from N = 4.6 n0. Unlike log-sum-exp it needs no
-    temperature beyond n0 and cannot overflow; it overshoots the hard max by at most 37% (at
-    N = n0), which only makes floors a little smaller there."""
-    return n_eff + n0 * math.exp(-n_eff / n0)
-
-
-def smooth_floors(
-    weight: Mapping[int, float],
-    capacity: int,
-    n0: float,
-    no_floor: Collection[int] = (),
-) -> dict[int, float]:
-    """F_i = w_i C / softmax(sum w, n0), in slots (a float: no rounding). no_floor tenants: 0."""
-    share = capacity / soft_max_tenants(sum(weight.values()), n0)
-    return {t: 0.0 if t in no_floor else w * share for t, w in weight.items()}
-
-
-def fair_log_factor(floor: float, used: float, k: float, clip: float) -> float:
-    """ln of the factor on a tenant's chunk values: k x with x = (F - used) / (F + 1) soft-clipped
-    to +-clip. Positive below the floor (its chunks are worth more, so they stay), negative above
-    (they go first); continuous everywhere, with the +1 slot keeping F = 0 finite."""
-    x = (floor - used) / (floor + 1.0)
-    return k * clip * math.tanh(x / clip)
-
-
-def chain_density(
-    tenant: int,
-    listed: list[Chunk],
-    cost_ms: Callable[[Chunk], float],
-    span_ms: Callable[[int, int], float] | None,
-) -> dict[tuple[int, int], float]:
-    """(tenant, endpoint chunk id) -> ms per slot, for one chain's chunks (tail first): each
-    restore endpoint with the chunks under it down to the next endpoint (a segment)."""
-    dens: dict[tuple[int, int], float] = {}
-    if not listed[0].chain:  # unknown chain: one chunk, valued on its own
-        dens[tenant, listed[0].id] = cost_ms(listed[0]) / max(1, listed[0].slots)
-        return dens
-
-    def segment(members: list[Chunk], below: int) -> None:
-        """Price the segment `members` (endpoint first) whose next endpoint down ends at `below`."""
-        if not (members and members[0].tail):
-            return
-        end = members[0].pos
-        if span_ms is not None and 0 <= below < end:
-            cost = span_ms(below, end)
-        else:
-            cost = sum(map(cost_ms, members))
-        dens[tenant, members[0].id] = cost / max(1, sum(c.slots for c in members))
-
-    start = 0  # chunks go tail first: an endpoint opens its segment
-    for i, chunk in enumerate(listed):
-        if chunk.tail:
-            segment(listed[start:i], chunk.pos)
-            start = i
-    segment(listed[start:], 0)
-    return dens
-
-
-def select_victims_smooth(
-    need: int,
-    used: Mapping[int, int],
-    batch_used: Mapping[int, int],
-    capacity: int,
-    floor: Mapping[int, float],
-    chunks_of: Callable[[int, bool, set[int]], Iterable[Chunk]],
-    chain_p: Callable[[int, list[Chunk]], float],
-    cost_ms: Callable[[Chunk], float],
-    partial: bool = False,
-    knobs: Mapping[str, float] = SMOOTH_DEFAULTS,
-    span_ms: Callable[[int, int], float] | None = None,
-    plan_cache: dict[int, tuple[dict, dict]] | None = None,
-    plan_builder: Callable[[int], tuple[dict, dict] | None] | None = None,
-) -> list[tuple[str, Chunk, float]] | None:
-    """pool_floor_mode smooth: after every chunk, the victim is the chain tail (chunks go tail
-    first, so a chain never keeps blocks behind a hole) with the least
-
-        value = P(return | chain idle age) x recompute_ms(segment) / slots(segment)   x fairness x batch
-
-    where a segment is a restore endpoint (a chunk with a tail-group piece) with the chunks
-    under it down to the next endpoint: what its loss stops a restore from reaching, over the
-    slots that buy it (span_ms(a, b): GPU-ms to prefill tokens a..b of a prefix, from the
-    positions; without it the sum of cost_ms over the segment's chunks). A hybrid chain's 8-slot tail chunk therefore carries the whole prefix's
-    value over the whole chain's slots, not one chunk's. A chunk with no endpoint at or above
-    it (stranded) is worth nothing and goes first.
-
-    over all tenants at once; there is no tenant pick. fairness = exp(k x), rising smoothly as a
-    tenant's holdings fall below its floor; batch = exp(-batch_k B / (BATCH_CAP C)) for a batch
-    chunk (B: batch slots held), so batch is squeezed harder the more of it there is, with no
-    cap to cross. A chunk already on disk costs nothing to lose (value 0 before the factors).
-    plan_cache: tenant -> (chains, density), what a tenant's first listing of chunks yields (the
-    chunk lists per chain, tail first, and each endpoint's ms per slot). The caller owns validity:
-    it drops an entry whenever anything chunks_of, cost_ms or span_ms read for that tenant has
-    changed. A hit skips chunks_of and the pricing; the values (chain_p) are always recomputed.
-    plan_builder(tenant): on a first-listing miss, a (chains, density) built some cheaper way
-    that must equal what chunks_of and chain_density would give, or None to use them.
-    Returns (reason, chunk, ln value before the factors) with reason over_share (the tenant holds more than its
-    floor), under_share, or batch_cap (a batch chunk while batch holds more than its share):
-    labels only, nothing is decided by them. Ties go to the older chain."""
-    used, batch_used = dict(used), dict(batch_used)
-    plans: dict[int, dict[object, deque[Chunk]]] = {}
-    prob: dict[tuple[int, object], float] = {}
-    density: dict[tuple[int, int], float] = {}  # (tenant, endpoint chunk id) -> ms per slot
-    heaps: dict[tuple[int, bool], list] = {}
-    exhausted: set[int] = set()
-    taken: set[int] = set()
-    chosen: list[tuple[str, Chunk, float]] = []
-    freed = 0
-    batch_slots = float(sum(batch_used.values()))
-    seq = 0
-
-    def push(tenant: int, chain: object) -> None:
-        nonlocal seq
-        queue = plans[tenant][chain]
-        while queue and not taken.isdisjoint(queue[0].members):
-            queue.popleft()
-        if not queue:
-            del plans[tenant][chain]
-            return
-        tail = queue[0]
-        value = (
-            0.0
-            if tail.on_disk
-            else prob[tenant, chain] * density.get((tenant, tail.id), 0.0)
-        )
-        seq += 1
-        age = tail.stamp if tail.chain_stamp is None else tail.chain_stamp
-        heapq.heappush(
-            heaps.setdefault((tenant, tail.cls == BATCH), []),
-            (math.log(max(value, 1e-30)), age, seq, chain),
-        )
-
-    def listing(tenant: int, first: bool) -> tuple[dict, dict]:
-        """The tenant's chunks by chain, and each endpoint's ms per slot (a cache hit on the
-        first listing, when nothing is taken yet)."""
-        if first and plan_cache is not None and tenant in plan_cache:
-            return plan_cache[tenant]
-        built = plan_builder(tenant) if first and plan_builder is not None else None
-        if built is None:
-            lists: dict[object, list[Chunk]] = {}
-            for i, chunk in enumerate(chunks_of(tenant, False, taken)):
-                lists.setdefault(chunk.chain or ("own", tenant, i), []).append(chunk)
-            dens: dict[tuple[int, int], float] = {}
-            for listed in lists.values():
-                dens.update(chain_density(tenant, listed, cost_ms, span_ms))
-            built = lists, dens
-        if first and plan_cache is not None:
-            plan_cache[tenant] = built
-        return built
-
-    def refill(tenant: int, first: bool = False) -> bool:
-        lists, dens = listing(tenant, first)
-        if not lists:
-            return False
-        chains = {chain: deque(listed) for chain, listed in lists.items()}
-        plans[tenant] = chains
-        heaps.pop((tenant, False), None)
-        heaps.pop((tenant, True), None)
-        density.update(dens)
-        for chain, listed in lists.items():
-            prob[tenant, chain] = chain_p(tenant, listed)
-        for chain in list(chains):
-            push(tenant, chain)
-        return True
-
-    for tenant, held in used.items():
-        if held > 0 and not refill(tenant, True):
-            exhausted.add(tenant)
-    k, clip = knobs["fair_k"], knobs["fair_clip"]
-    while freed < need:
-        best = None
-        for (tenant, is_batch), heap in heaps.items():
-            while heap and (heap[0][3] not in plans.get(tenant, ())):
-                heapq.heappop(heap)
-            if not heap or tenant in exhausted:
-                continue
-            log_value, age, _, chain = heap[0]
-            score = log_value + fair_log_factor(
-                floor.get(tenant, 0.0), used[tenant], k, clip
-            )
-            if is_batch:
-                score -= knobs["batch_k"] * batch_slots / max(1.0, BATCH_CAP * capacity)
-            key = (score, age, tenant)
-            if best is None or key < best[0]:
-                best = key, tenant, is_batch, chain, log_value
-        if best is None:
-            again = [
-                t
-                for t in used
-                if used[t] > 0 and t not in exhausted and not plans.get(t)
-            ]
-            if not again:
-                break
-            for tenant in again:
-                if not refill(tenant):
-                    exhausted.add(tenant)
-            continue
-        _, tenant, is_batch, chain, log_value = best
-        heapq.heappop(heaps[(tenant, is_batch)])
-        chunk = plans[tenant][chain].popleft()
-        over = used[tenant] > floor.get(tenant, 0.0)
-        reason = (
-            "batch_cap"
-            if chunk.cls == BATCH and batch_slots > BATCH_CAP * capacity
-            else "over_share"
-            if over
-            else "under_share"
-        )
-        taken.update(chunk.members)
-        chosen.append((reason, chunk, log_value))
-        freed += chunk.slots
-        used[chunk.tenant] -= chunk.slots
-        if chunk.cls == BATCH:
-            batch_used[chunk.tenant] = batch_used.get(chunk.tenant, 0) - chunk.slots
-            batch_slots -= chunk.slots
-        push(tenant, chain)
-    return chosen if freed >= need or partial else None
 
 
 def percentile(samples: Iterable[float], q: float) -> float:
@@ -1058,343 +616,6 @@ REUSE_OPS = ("probe", "lease", "store")
 REUSE_HALVE_AT = 2000  # a bucket's counts are halved past this, so old behavior fades
 
 
-def evidence_bin(age: float) -> int:
-    x = (math.log(max(age, 1.0)) - EVIDENCE_LO_LN) / EVIDENCE_STEP_LN
-    return min(EVIDENCE_BINS - 1, max(0, round(x)))
-
-
-class Episode:
-    """One chain's stretch at risk: from its last demand until the next one (or censoring)."""
-
-    __slots__ = ("start", "state", "evicted_at")
-
-    def __init__(self, start: float, state: str):
-        self.start, self.state = start, state
-        self.evicted_at: float | None = None  # when its latest key went to the ghost ledger
-
-
-class SurvivalEvidence:
-    """Return evidence as survival data on independent at-risk episodes.
-
-    One episode per (tenant, chain), from the chain's last demand to its next demand, whether the
-    chain is resident or evicted (the ghost ledger keeps hashes of evicted keys, so a later demand
-    is still seen). Per ln-age bin: events d (the episode ended in a demand there) and exposure E
-    (seconds at risk in that bin). An episode that ends otherwise (pool reset, the ledger forgot
-    the chain, trace end) is censored: its exposure counts and it never counts as a non-return.
-    Resident survivors count too: an open episode contributes its exposure so far whenever the
-    tables are rebuilt. Many slot hits of one request are one demand.
-
-    The posterior is a hazard multiplier rho(a) on the fitted prior's hazard, per bin:
-
-        pooled(a) = sum_i K(a, i) (d_i + m_pool h0_i) / sum_i K(a, i) (E0_i + m_pool h0_i)
-        own(a)    = sum_i K(a, i) (d_i + m_ten rho_pool_i h0_i) / sum_i K(a, i) (E0_i + m_ten h0_i)
-
-    with h0_i the prior's integrated hazard over bin i, E0_i the events the prior expects from the
-    exposure (exposure times the prior's hazard rate), K a Gaussian kernel in ln age. A pseudo
-    count of m chains is m h0_i events over m width_i seconds: the prior's own rate. rho = 1 with
-    no evidence, and the pooled estimate leaves the tenant's own evidence out of its own prior.
-    P(return within H | a) = 1 - exp(-(L(a + H) - L(a))) with L the cumulative of rho times the
-    prior hazard, so it is the prior exactly when rho = 1 and continuous in a. A zero denominator
-    (no evidence and no pseudo count) falls back to rho = 1. Counts fade by the number of closed
-    episodes (EVIDENCE_FADE_OBS), exposure included."""
-
-    def __init__(self, clock: Callable[[], float]):
-        self.clock = clock
-        self.open: dict[int, dict[object, Episode]] = {}
-        self.events: dict[int, list[float]] = {}  # tenant -> faded events per bin
-        self.exposure: dict[int, dict[str, list[float]]] = {}  # tenant -> state -> seconds
-        self._inc = 1.0
-        # Cumulative raw telemetry per tenant, never faded and kept across resets.
-        self.stats: dict[int, dict[str, float]] = {}
-        self.tables_built_at: float | None = None
-        self._tables_key: object = None
-        self._rho: dict[int, list[float]] = {}
-        self._rho_all: list[float] | None = None
-        self._p_cache: dict[tuple, Callable[[float], float]] = {}
-        self._kernels: dict[float, list[list[tuple[int, float]]]] = {}
-        self.rebuild_ms: deque[float] = deque(maxlen=SELECT_CPU_SAMPLES)
-        self.rebuilds = 0
-
-    def _stat(self, tenant: int) -> dict[str, float]:
-        stat = self.stats.get(tenant)
-        if stat is None:
-            stat = self.stats[tenant] = dict.fromkeys(
-                ("opened", "events", "censored", "matured_negatives", "exposure_s"), 0.0
-            )
-        return stat
-
-    def reset(self) -> None:
-        """A cache reset: every open episode is censored (counted, no evidence kept) and the
-        learned evidence is gone with the cache it described."""
-        for tenant, episodes in self.open.items():
-            self._stat(tenant)["censored"] += len(episodes)
-        self.open.clear()
-        self.events.clear()
-        self.exposure.clear()
-        self._inc = 1.0
-        self._invalidate()
-
-    def _invalidate(self) -> None:
-        self._tables_key = None
-        self.tables_built_at = None
-
-    # --- recording ---
-
-    def begin(self, tenant: int, chain: object, since: float | None = None) -> Episode:
-        """The chain is at risk from `since` (now) unless it already is."""
-        episodes = self.open.setdefault(tenant, {})
-        episode = episodes.get(chain)
-        if episode is None:
-            episode = episodes[chain] = Episode(
-                self.clock() if since is None else since, DEFAULT_STATE
-            )
-            self._stat(tenant)["opened"] += 1
-        return episode
-
-    def set_state(self, tenant: int, chain: object, state: str) -> None:
-        if state in STATES:
-            self.begin(tenant, chain).state = state
-
-    def state_of(self, tenant: int, chain: object) -> str:
-        """The state of the chain's open episode; DEFAULT_STATE for a chain not at risk."""
-        episode = self.open.get(tenant, {}).get(chain)
-        return DEFAULT_STATE if episode is None else episode.state
-
-    def retag(self, tenant: int, chain: object, state: str) -> bool:
-        """set_state for a chain that is at risk already; one that is not stays untouched (a
-        state update must not open an episode for blocks the pool does not hold)."""
-        episode = self.open.get(tenant, {}).get(chain)
-        if episode is None or state not in STATES:
-            return False
-        episode.state = state
-        return True
-
-    def demand(self, tenant: int, chain: object) -> None:
-        """A request asked for this chain (a hit, or a miss on a key the ledger remembers). The
-        first demand per REUSE_MIN_AGE_S ends the episode with an event; a chain not at risk yet
-        just starts one (its previous demand was not seen, so it has no age)."""
-        now = self.clock()
-        episodes = self.open.setdefault(tenant, {})
-        episode = episodes.get(chain)
-        if episode is None:
-            self.begin(tenant, chain, now)
-            return
-        age = now - episode.start
-        if age < REUSE_MIN_AGE_S:
-            return
-        self._close(tenant, episode, age, True)
-        episode.start, episode.evicted_at = now, None
-        self._stat(tenant)["opened"] += 1
-
-    def evicted(self, tenant: int, chain: object, idle: float, at: float) -> None:
-        self.begin(tenant, chain, at - idle).evicted_at = at
-
-    def lost(self, tenant: int, chain: object, at: float, until: float) -> None:
-        """The ledger dropped the record of an eviction at `at` (its window ended at `until`, or
-        its capacity ran out): when it was the chain's latest, the episode is censored."""
-        episode = self.open.get(tenant, {}).get(chain)
-        if episode is None or episode.evicted_at != at:
-            return
-        del self.open[tenant][chain]
-        self._close(tenant, episode, max(0.0, until - episode.start), False)
-
-    def _close(self, tenant: int, episode: Episode, age: float, event: bool) -> None:
-        self._inc /= 1.0 - 1.0 / EVIDENCE_FADE_OBS
-        if self._inc > 1e9:
-            for row in self.events.values():
-                row[:] = [v / self._inc for v in row]
-            for rows in self.exposure.values():
-                for row in rows.values():
-                    row[:] = [v / self._inc for v in row]
-            self._inc = 1.0
-        top = evidence_bin(age)
-        seconds = self.exposure.setdefault(tenant, {}).get(episode.state)
-        if seconds is None:
-            seconds = self.exposure[tenant][episode.state] = [0.0] * EVIDENCE_BINS
-        for i in range(top + 1):
-            seconds[i] += self._inc * (min(age, EVIDENCE_HI[i]) - EVIDENCE_LO[i])
-        if event:
-            row = self.events.get(tenant)
-            if row is None:
-                row = self.events[tenant] = [0.0] * EVIDENCE_BINS
-            row[top] += self._inc
-        stat = self._stat(tenant)
-        stat["events" if event else "censored"] += 1
-        stat["exposure_s"] += age
-        if age >= REUSE_WINDOW_S:
-            stat["matured_negatives"] += 1  # a full window at risk without a demand
-
-    # --- tables ---
-
-    def _open_exposure(self, now: float) -> dict[int, dict[str, list[float]]]:
-        """Seconds at risk per bin of the episodes still open, per tenant and state."""
-        out: dict[int, dict[str, list[float]]] = {}
-        for tenant, episodes in self.open.items():
-            count: dict[str, list[int]] = {}
-            part: dict[str, list[float]] = {}
-            for episode in episodes.values():
-                age = now - episode.start
-                if age <= 0:
-                    continue
-                top = evidence_bin(age)
-                c = count.setdefault(episode.state, [0] * EVIDENCE_BINS)
-                p = part.setdefault(episode.state, [0.0] * EVIDENCE_BINS)
-                c[top] += 1
-                p[top] += age - EVIDENCE_LO[top]
-            rows = {}
-            for state, c in count.items():
-                row, longer = part[state], 0
-                for i in range(EVIDENCE_BINS - 1, -1, -1):
-                    row[i] += longer * (EVIDENCE_HI[i] - EVIDENCE_LO[i]) if longer else 0.0
-                    longer += c[i]
-                rows[state] = row
-            if rows:
-                out[tenant] = rows
-        return out
-
-    def _kernel(self, h: float) -> list[list[tuple[int, float]]]:
-        kernel = self._kernels.get(h)
-        if kernel is None:
-            reach = max(1, math.ceil(5 * h / EVIDENCE_STEP_LN))
-            kernel = []
-            for j in range(EVIDENCE_BINS):
-                row = []
-                for i in range(max(0, j - reach), min(EVIDENCE_BINS, j + reach + 1)):
-                    z = (i - j) * EVIDENCE_STEP_LN / h
-                    row.append((i, math.exp(-0.5 * z * z)))
-                kernel.append(row)
-            self._kernels.clear()
-            self._kernels[h] = kernel
-        return kernel
-
-    @staticmethod
-    def _smooth(kernel, num: list[float], den: list[float]) -> list[float]:
-        out = []
-        for row in kernel:
-            n = sum(w * num[i] for i, w in row)
-            d = sum(w * den[i] for i, w in row)
-            out.append(n / d if d > 1e-300 and math.isfinite(n / d) else 1.0)
-        return out
-
-    def rebuild(self, curves: Mapping[str, ReturnCurve], knobs: Mapping) -> None:
-        """Rebuild every tenant's hazard multiplier (the P tables are made from it on demand)."""
-        started = time.perf_counter()
-        now = self.clock()
-        self._p_cache.clear()
-        self._rho.clear()
-        self._rho_all = None
-        grids = {state: curve.grid() for state, curve in curves.items()}
-        base = grids[DEFAULT_STATE]
-        if knobs.get("learn", True):
-            kernel = self._kernel(knobs["bandwidth_log"])
-            m_pool, m_own = knobs["pseudo_pool"], knobs["pseudo_tenant"]
-            opened = self._open_exposure(now)
-            tenants = sorted({*self.events, *self.exposure, *opened})
-            d_of: dict[int, list[float]] = {}
-            e_of: dict[int, list[float]] = {}  # events the prior expects from the exposure
-            for t in tenants:
-                d_of[t] = [v / self._inc for v in self.events.get(t, [0.0] * EVIDENCE_BINS)]
-                expect = [0.0] * EVIDENCE_BINS
-                for rows, scale in ((self.exposure.get(t, {}), 1 / self._inc), (opened.get(t, {}), 1.0)):
-                    for state, row in rows.items():
-                        rate = grids.get(state, base).rate
-                        for i in range(EVIDENCE_BINS):
-                            expect[i] += scale * row[i] * rate[i]
-                e_of[t] = expect
-            n = EVIDENCE_BINS
-            D = [sum(d_of[t][i] for t in tenants) for i in range(n)]
-            E = [sum(e_of[t][i] for t in tenants) for i in range(n)]
-            h0 = base.h0
-            self._rho_all = self._smooth(
-                kernel, [D[i] + m_pool * h0[i] for i in range(n)], [E[i] + m_pool * h0[i] for i in range(n)]
-            )
-            for t in tenants:
-                pool = self._smooth(
-                    kernel,
-                    [max(0.0, D[i] - d_of[t][i]) + m_pool * h0[i] for i in range(n)],
-                    [max(0.0, E[i] - e_of[t][i]) + m_pool * h0[i] for i in range(n)],
-                )
-                self._rho[t] = self._smooth(
-                    kernel,
-                    [d_of[t][i] + m_own * pool[i] * h0[i] for i in range(n)],
-                    [e_of[t][i] + m_own * h0[i] for i in range(n)],
-                )
-        self.tables_built_at = now
-        self.rebuilds += 1
-        self.rebuild_ms.append((time.perf_counter() - started) * 1000.0)
-
-    def p(
-        self,
-        tenant: int,
-        curves: Mapping[str, ReturnCurve],
-        knobs: Mapping,
-        state: str = DEFAULT_STATE,
-    ) -> Callable[[float], float]:
-        """P(return within the curve's horizon | idle age) for a tenant's chain: a table lookup
-        (the tables are rebuilt at most every refresh_s, by tick or by the first read after)."""
-        curve = curves.get(state) or curves[DEFAULT_STATE]
-        key = (
-            tuple(id(c) for _, c in sorted(curves.items())),
-            knobs.get("learn", True),
-            knobs["bandwidth_log"],
-            knobs["pseudo_pool"],
-            knobs["pseudo_tenant"],
-        )
-        now = self.clock()
-        if (
-            key != self._tables_key
-            or self.tables_built_at is None
-            or now - self.tables_built_at >= knobs.get("refresh_s", 0.0)
-        ):
-            self.rebuild(curves, knobs)
-            self._tables_key = key
-        cached = self._p_cache.get((tenant, id(curve)))
-        if cached is not None:
-            return cached
-        rho = self._rho.get(tenant, self._rho_all)
-        if rho is None:
-            cached = curve.p  # prior only: exactly the fitted curve
-        else:
-            cached = self._make_p(curve, rho)
-        self._p_cache[tenant, id(curve)] = cached
-        return cached
-
-    @staticmethod
-    def _make_p(curve: ReturnCurve, rho: list[float]) -> Callable[[float], float]:
-        grid = curve.grid()
-        cumulative = [0.0]
-        for r, h in zip(rho, grid.h0):
-            cumulative.append(cumulative[-1] + r * h)
-
-        def hazard_to(u: float) -> float:
-            j = max(0, bisect.bisect_right(EVIDENCE_LO, u) - 1)
-            return cumulative[j] + rho[j] * (grid.ln_s_lo[j] - ln_survival(curve, u))
-
-        def p(age: float) -> float:
-            age = max(REUSE_MIN_AGE_S, age)
-            gap = hazard_to(age + curve.horizon_s) - hazard_to(age)
-            return min(1.0, max(0.0, -math.expm1(-max(0.0, gap))))
-
-        return p
-
-    def export(self) -> dict:
-        now = self.clock()
-        tenants = {}
-        for tenant in sorted({*self.stats, *self.open}):
-            stat = dict(self._stat(tenant))
-            stat["open"] = len(self.open.get(tenant, ()))
-            tenants[str(tenant)] = stat
-        samples = sorted(self.rebuild_ms)
-        return dict(
-            tenants=tenants,
-            opportunities=sum(s["opened"] for s in self.stats.values()),
-            matured_negatives=sum(s["matured_negatives"] for s in self.stats.values()),
-            table_age_s=None if self.tables_built_at is None else now - self.tables_built_at,
-            rebuilds=self.rebuilds,
-            rebuild_ms_p99=samples[min(len(samples) - 1, int(0.99 * len(samples)))] if samples else 0.0,
-        )
-
-
 class ReuseHistory:
     """What eviction cost, and how often idle chunks come back. Numbers only.
 
@@ -1418,8 +639,7 @@ class ReuseHistory:
         self.clock = clock
         self.tokens_per_slot = tokens_per_slot
         # key -> (victim tenant, evictor tenant, evicted at, idle age bucket, chain)
-        # Each also ends with the idle age, which the smooth evidence bins by (ln age).
-        self.evicted: OrderedDict[bytes, tuple[int, int, float, int, object, float]] = (
+        self.evicted: OrderedDict[bytes, tuple[int, int, float, int, object]] = (
             OrderedDict()
         )
         # Keys of pending records a probe has seen: the record stays pending, so a probe is
@@ -1439,9 +659,6 @@ class ReuseHistory:
         # Independent observations per idle-age bucket: one per chain per second, since one
         # request touching a long chain is many slot hits but one return.
         self.support = [0] * (len(REUSE_EDGES_S) + 1)
-        # pool_floor_mode smooth: survival evidence on independent at-risk episodes (the slot
-        # counters above stay as telemetry and for pool_floor_mode p_return).
-        self.episodes = SurvivalEvidence(clock)
         self._support_seen: set[tuple[object, int]] = set()
         self._support_second = -1
         self.epoch = 0  # bumped by reset(): what was learned or pending before is gone
@@ -1453,7 +670,6 @@ class ReuseHistory:
         self.evicted.clear()
         self.probed.clear()
         self.curve.clear()
-        self.episodes.reset()
         self.support = [0] * len(self.support)
         self._support_seen.clear()
         self.epoch += 1
@@ -1474,7 +690,6 @@ class ReuseHistory:
         bucket: int,
         returned: bool,
         chain: object = None,
-        age: float = 1.0,
     ) -> None:
         second = int(self.clock())
         if second != self._support_second:
@@ -1492,13 +707,9 @@ class ReuseHistory:
                 cell[1] //= 2
 
     def hit(self, tenant: int, idle: float, chain: object = None) -> None:
-        """A slot of a resident chain was used. Slot telemetry only; the chain's demand (once per
-        request, whatever its slot count) is `demand`."""
+        """A slot of a resident chain was used (slot telemetry)."""
         if idle >= REUSE_MIN_AGE_S:
-            self._count(tenant, self.bucket(idle), True, chain, idle)
-
-    def demand(self, tenant: int, chain: object) -> None:
-        self.episodes.demand(tenant, chain)
+            self._count(tenant, self.bucket(idle), True, chain)
 
     def evict(
         self,
@@ -1514,9 +725,7 @@ class ReuseHistory:
             self.slots[tenant, "evicted_cross"] += 1
         self.evicted.pop(key, None)
         self.probed.discard(key)
-        self.evicted[key] = (tenant, evictor, now, self.bucket(idle), chain, idle)
-        if chain is not None:
-            self.episodes.evicted(tenant, chain, idle, now)
+        self.evicted[key] = (tenant, evictor, now, self.bucket(idle), chain)
         self.drain()
 
     def drain(self) -> None:
@@ -1527,7 +736,7 @@ class ReuseHistory:
             if not self.evicted:
                 return
             oldest = next(iter(self.evicted))
-            owner, _, at, bucket, chain, idle = self.evicted[oldest]
+            owner, _, at, bucket, chain = self.evicted[oldest]
             expired = now - at > REUSE_WINDOW_S
             if len(self.evicted) <= REUSE_REMEMBER and not expired:
                 return
@@ -1537,13 +746,9 @@ class ReuseHistory:
                 self.probe_only_expired += expired
             if expired:
                 self.expired_negatives += 1
-                self._count(owner, bucket, False, chain, idle)
+                self._count(owner, bucket, False, chain)
             else:  # the cap dropped it before its window ended: neither return nor trial
                 self.capacity_drops += 1
-            if chain is not None:  # the ledger lost the chain: censored, never a non-return
-                self.episodes.lost(
-                    owner, chain, at, min(now, at + REUSE_WINDOW_S) if expired else now
-                )
 
     def probe(self, key: bytes) -> None:
         """A speculative lookup missed on this key. If the ledger remembers its eviction, count
@@ -1553,7 +758,7 @@ class ReuseHistory:
         entry = self.evicted.get(key)
         if entry is None or key in self.probed:
             return
-        tenant, evictor, at, _, _, _ = entry
+        tenant, evictor, at, _, _ = entry
         if self.clock() - at > REUSE_WINDOW_S:
             return
         self.probed.add(key)
@@ -1567,22 +772,18 @@ class ReuseHistory:
         entry = self.evicted.pop(key, None)
         if entry is None:
             return
-        tenant, evictor, at, bucket, chain, idle = entry
+        tenant, evictor, at, bucket, chain = entry
         probed = key in self.probed
         self.probed.discard(key)
         if self.clock() - at > REUSE_WINDOW_S:
             self.probe_only_expired += probed
-            self._count(tenant, bucket, False, chain, idle)
-            if chain is not None:
-                self.episodes.lost(tenant, chain, at, at + REUSE_WINDOW_S)
+            self._count(tenant, bucket, False, chain)
             return
-        if chain is not None:
-            self.episodes.demand(tenant, chain)
         self.slots[tenant, op] += 1
         if evictor != tenant:
             self.slots[tenant, op + "_cross"] += 1
         self.tokens[tenant, op] += self.tokens_per_slot
-        self._count(tenant, bucket, True, chain, idle)
+        self._count(tenant, bucket, True, chain)
 
     def stored(self, key: bytes) -> None:
         """The key is back in the pool, written by a request that did not look first."""
@@ -1606,20 +807,6 @@ class ReuseHistory:
             return (own[b][0] + REUSE_PRIOR * prior) / (own[b][1] + REUSE_PRIOR)
 
         return p
-
-    def p_smooth(
-        self,
-        tenant: int,
-        prior: "ReturnCurve | Mapping[str, ReturnCurve]",
-        knobs: Mapping,
-        state: str = DEFAULT_STATE,
-    ) -> Callable[[float], float]:
-        """The chance a chain of this tenant idle `age` seconds is asked for again, smooth in age:
-        the fitted prior's hazard times the evidence multiplier of SurvivalEvidence (tenant
-        shrunk to the pool without the tenant, the pool to the prior). knobs learn=false: the
-        prior itself."""
-        curves = {DEFAULT_STATE: prior} if isinstance(prior, ReturnCurve) else prior
-        return self.episodes.p(tenant, curves, knobs, state)
 
     def export(self) -> dict:
         self.drain()
@@ -1645,7 +832,6 @@ class ReuseHistory:
                 for t in tenants
             ],
             curve={str(t): row for t, row in self.curve.items() if t == -1},
-            episodes=self.episodes.export(),
         )
 
 
@@ -1762,50 +948,15 @@ class PoolIndex:
         # Live policy (op_set_policy, from the gateway). Off keeps plain oldest-first order.
         self.evict_value = False
         self.pool_share = True  # off: plain oldest-first across tenants
-        self.pool_floor_mode = "window"
         self._active_window_s: float | None = None  # None: module ACTIVE_WINDOW_S
         self._min_share_tenants: int | None = None  # None: module MIN_SHARE_TENANTS
-        # pool_floor_mode smooth (set_policy: pool_return_curve, pool_recompute_cost, pool_smooth)
-        self.return_curve = load_return_curve(os.environ.get("SOM_POOL_RETURN_CURVE"))
-        # One prior per chain state (all the same until set per state); return_curve is the
-        # DEFAULT_STATE one and what a chain of unknown state gets.
-        self.state_curves = dict.fromkeys(STATES, self.return_curve)
-        self.fair_by = "R"  # which of fair_R / fair_k was set last: the other is derived
         self.select_ms: deque[float] = deque(maxlen=SELECT_CPU_SAMPLES)
-        self.recompute_cost = load_recompute_cost()
-        self.smooth = dict(SMOOTH_DEFAULTS)
-        self.last_victim_log_value: float | None = (
-            None  # ln value density of the last victim
-        )
         # Tenants inside the active window at the last victim choice (the victim-active metric).
         self._floor_active: set[int] = set()
-        # Smooth selection caches each tenant's chunk listing (see _plan_valid): tenant_ver bumps
-        # whenever a slot of the tenant changes in a way the listing reads.
-        self.tenant_ver: Counter[int] = Counter()
-        # _chain_cache: per chain (tenant, conversation tag), its chunk listing; a change to the
-        # chain drops the entry. tenant_chains: the chains each tenant holds. linked: slots holding another piece of the same block under
-        # a different tenant or chain, whose chunks they are therefore part of.
-        self.tenant_chains: dict[int, set[int]] = {}
-        self.linked: dict[int, set[int]] = {}
-        self._group_suffix = [g.to_bytes(4, "big") for g in self.group_ids]
-        self._chain_cache: dict[tuple[int, int], tuple] = {}
-        self._plans: dict[int, tuple[int, int | None, tuple[dict, dict], tuple]] = {}
-        self._plan_basis: tuple | None = None
-        self._affected: set[tuple[int, int]] = set()
-        self._affected_tenants: set[int] = set()
-        self._protected: set[bytes] = set()
-        self._truncated: dict[int, tuple[str, ...]] = {}
-        self._chain_latest: dict[tuple[int, int, int], tuple[int, float]] = {}
         self.value_scored = 0  # victim plans ranked by value
         self.value_reordered = (
             0  # of those, plans whose order differs from plain LRU order
         )
-
-    def refresh_evidence(self) -> None:
-        """Rebuild the return-evidence tables when they are older than refresh_s (the server's
-        tick calls this, so eviction normally only looks tables up)."""
-        if self.pool_floor_mode == "smooth":
-            self.reuse.p_smooth(UNATTRIBUTED, self.state_curves, self.smooth)
 
     @property
     def active_window_s(self) -> float:
@@ -1852,53 +1003,10 @@ class PoolIndex:
         ):
             raise RuntimeError("shared pool: slot no longer holds that block")
 
-    def _dirty(self, slot: int) -> None:
-        """A slot changed in a way a chunk listing reads: the listing of its tenant and of its
-        chain is stale, and so is that of any slot it shares a block with (linked)."""
-        tenant = self.tenant[slot]
-        self.tenant_ver[tenant] += 1
-        self._chain_cache.pop((tenant, self.conv[slot]), None)
-        if self.linked and slot in self.linked:
-            for other in self.linked[slot]:
-                self.tenant_ver[self.tenant[other]] += 1
-                self._chain_cache.pop((self.tenant[other], self.conv[other]), None)
-
-    def _siblings(self, slot: int) -> list[int]:
-        """Other slots holding any group (or another copy) of this slot's block."""
-        stem = self.key[slot][:-4]
-        return [
-            other
-            for suffix in self._group_suffix
-            for other in self.by_key.get(stem + suffix, ())
-            if other != slot
-        ]
-
-    def _link(self, slot: int) -> None:
-        """Record the siblings that belong to another tenant or chain: a chunk spans them, so a
-        change to either side changes both listings."""
-        mine = self.tenant[slot], self.conv[slot]
-        for other in self._siblings(slot):
-            if (self.tenant[other], self.conv[other]) != mine:
-                self.linked.setdefault(slot, set()).add(other)
-                self.linked.setdefault(other, set()).add(slot)
-                self.tenant_ver[self.tenant[other]] += 1
-                self._chain_cache.pop((self.tenant[other], self.conv[other]), None)
-
-    def _unlink(self, slot: int) -> None:
-        for other in self.linked.pop(slot, ()):
-            self.tenant_ver[self.tenant[other]] += 1
-            self._chain_cache.pop((self.tenant[other], self.conv[other]), None)
-            peers = self.linked[other]
-            peers.discard(slot)
-            if not peers:
-                del self.linked[other]
-
     def _hash_in(self, slot: int, key: bytes) -> None:
         self.meter.advance()
         self.key[slot] = key
         self.by_key.setdefault(key, []).append(slot)
-        self._dirty(slot)
-        self._link(slot)
         tenant, cls = self.tenant[slot], self.cls[slot]
         self.used[tenant] += 1
         self.class_used[cls] += 1
@@ -1908,8 +1016,6 @@ class PoolIndex:
     def _hash_out(self, slot: int) -> None:
         self.meter.advance()
         key = self.key[slot]
-        self._dirty(slot)
-        self._unlink(slot)
         copies = self.by_key[key]
         copies.remove(slot)
         if not copies:
@@ -1941,7 +1047,6 @@ class PoolIndex:
     def _write_over(self, slot: int) -> None:
         """A WRITING slot stops being one (published, aborted, quarantined or dropped)."""
         self.nwriting -= 1
-        self._dirty(slot)
         group = self.tenant[slot], self.conv[slot]
         writing = self.writing_chain.get(group)
         if writing is not None:
@@ -1950,7 +1055,6 @@ class PoolIndex:
                 del self.writing_chain[group]
 
     def _make_ready(self, slot: int) -> None:
-        self._dirty(slot)
         self.phase[slot] = READY
         self._write_over(slot)
         self.lru[slot] = None
@@ -1963,7 +1067,6 @@ class PoolIndex:
             self.chains.setdefault((self.tenant[slot], self.conv[slot]), set()).add(
                 slot
             )
-            self.tenant_chains.setdefault(self.tenant[slot], set()).add(self.conv[slot])
         if not self.pins[slot]:
             self.nevict += 1
         self.version += 1
@@ -1974,7 +1077,6 @@ class PoolIndex:
         """Take a READY slot out of the index. A pinned slot waits for its readers."""
         self.meter.advance()
         key = self.key[slot]
-        self._dirty(slot)
         del self.lru[slot]
         tenant = self.tenant[slot]
         del self.tenant_lru[tenant][slot]
@@ -2000,14 +1102,8 @@ class PoolIndex:
     def _chain_gone(self, tenant: int, conv: int) -> None:
         """The last READY slot of a chain left it."""
         del self.chains[(tenant, conv)]
-        mine = self.tenant_chains[tenant]
-        mine.discard(conv)
-        if not mine:
-            del self.tenant_chains[tenant]
-        self._chain_cache.pop((tenant, conv), None)
 
     def _pin(self, rank: int, slot: int) -> None:
-        self._dirty(slot)
         if not self.pins[slot]:
             self.npinned += 1
             self.tenant_pinned[self.tenant[slot]] += 1
@@ -2017,7 +1113,6 @@ class PoolIndex:
         self.rank_pins[rank][slot] += 1
 
     def _unpin(self, rank: int, slot: int) -> None:
-        self._dirty(slot)
         mine = self.rank_pins[rank]
         if mine[slot] <= 0:
             raise RuntimeError("shared pool: unpin of a slot this rank has not pinned")
@@ -2039,10 +1134,8 @@ class PoolIndex:
             self.nevict += 1
 
     def _touch(self, slot: int) -> None:
-        self._dirty(slot)
         chain = (self.tenant[slot], self.conv[slot] or ~slot)
         self.reuse.hit(self.tenant[slot], self.clock() - self.used_at[slot], chain)
-        self.reuse.demand(self.tenant[slot], chain)
         self.lru.move_to_end(slot)
         self.tenant_lru[self.tenant[slot]].move_to_end(slot)
         self.recency += 1
@@ -2053,8 +1146,6 @@ class PoolIndex:
         """Make a READY slot a block of another conversation of the same tenant (a prefix
         that several conversations share belongs to whichever used it last)."""
         tenant, old = self.tenant[slot], self.conv[slot]
-        self._dirty(slot)
-        self._unlink(slot)
         if old:
             chain = self.chains[(tenant, old)]
             chain.discard(slot)
@@ -2062,9 +1153,6 @@ class PoolIndex:
                 self._chain_gone(tenant, old)
         self.conv[slot] = conv
         self.chains.setdefault((tenant, conv), set()).add(slot)
-        self.tenant_chains.setdefault(tenant, set()).add(conv)
-        self._dirty(slot)
-        self._link(slot)
         self._emit("retag", slot, self.key[slot])
 
     def _own_write(self, rank: int, slot: int, key: bytes, gen: int) -> None:
@@ -2108,9 +1196,6 @@ class PoolIndex:
             pos=self.pos[first],
             slots=len(pieces),
             pieces=tuple(pieces),
-            tail=not self.tail_groups
-            or {int.from_bytes(self.key[p][-4:], "big") for p in pieces}
-            >= set(self.group_ids),
         )
 
     def _write_ceiling(
@@ -2211,339 +1296,6 @@ class PoolIndex:
             active.add(requester)
         return active
 
-    def return_weights(self, requester: int | None = None) -> dict[int, float]:
-        """pool_floor_mode p_return: each seen tenant's estimated chance of returning at its
-        current idle age (ReuseHistory.p_return: its own curve, smoothed toward the pooled
-        one), 1 for a tenant touched within REUSE_MIN_AGE_S and for the requester. Where
-        ReuseHistory has too little support for that age the tenant is judged by the window:
-        1 inside it, 0 outside.
-
-        Only tenants that hold slots or have current demand (touched within REUSE_MIN_AGE_S, or
-        the requester) are weighed: a tenant that holds nothing and is idle has no floor to
-        protect, and would otherwise shrink everyone's floor forever."""
-        now = self.clock()
-        weight: dict[int, float] = {}
-        if self.pool_floor_mode == "smooth":
-            for tenant in {
-                *self.last_seen,
-                *([] if requester is None else [requester]),
-            }:
-                idle = max(0.0, now - self.last_seen.get(tenant, now))
-                p = self.reuse.p_smooth(tenant, self.state_curves, self.smooth)(idle)
-                # Expected useful resident demand: the chance of returning times whether
-                # there is anything to protect (1 - exp(-slots held): 0 for none, smooth in
-                # between). The requester is current demand and needs no residents.
-                held = 1.0 if tenant == requester else -math.expm1(-self.used.get(tenant, 0))
-                weight[tenant] = p * held
-            return weight
-        for tenant, seen in self.last_seen.items():
-            idle = max(0.0, now - seen)
-            if idle > REUSE_MIN_AGE_S and self.used.get(tenant, 0) <= 0:
-                continue
-            if idle <= REUSE_MIN_AGE_S:
-                p = 1.0
-            else:
-                p = self.reuse.p_return(tenant)(idle)
-                if p is None:
-                    p = 1.0 if idle <= self.active_window_s else 0.0
-            weight[tenant] = min(1.0, max(0.0, p))
-        if requester is not None:
-            weight[requester] = 1.0
-        return weight
-
-    def smooth_floors(self, requester: int | None = None) -> dict[int, float]:
-        """Per-tenant floor in slots under pool_floor_mode smooth (see smooth_floors())."""
-        return smooth_floors(
-            self.return_weights(requester),
-            self.slots,
-            self.min_share_tenants,
-            self.no_floor,
-        )
-
-    def _listed(
-        self,
-        tenant: int,
-        batch_only: bool,
-        taken: set[int],
-        protected: set[bytes],
-        writing: tuple[int, int],
-    ) -> Iterable[Chunk]:
-        """_chunks_of as smooth selection reads it; a first listing (nothing taken) also records
-        which chain_truncated_* counters it raised, to raise them again on a cache hit."""
-        names = [f"chain_truncated_{w}" for w in ("window", "scan", "limit")]
-        before = [self.counts[n] for n in names]
-        yield from self._chunks_of(
-            tenant,
-            batch_only,
-            taken,
-            protected,
-            writing,
-            EVICT_VALUE_CHAINS,
-            EVICT_VALUE_CHUNKS,
-        )
-        if not taken:
-            self._truncated[tenant] = tuple(
-                n for n, b in zip(names, before) if self.counts[n] > b
-            )
-
-    def _plan_cache(
-        self, protected: set[bytes], requester: int, conv: int
-    ) -> dict[int, tuple[dict, dict]]:
-        """The still-valid cached listings (tenant -> (chains, density)).
-
-        Cached listings are built without a protected set. The protected keys that name a slot
-        make the chains of those slots (and of any slot sharing their block) affected: a tenant
-        holding one is listed afresh this call, its unaffected chains still from the chain cache,
-        and is not stored. A listing also reads the cost model (a change drops all of them) and,
-        for the requester, its conversation (the chain being written)."""
-        basis = (tuple(sorted(self.recompute_cost.items())), self.chunk_tokens)
-        if basis != self._plan_basis:
-            self._plans.clear()
-            self._chain_cache.clear()
-            self._plan_basis = basis
-        affected: set[tuple[int, int]] = set()
-        for key in protected:
-            for slot in self.by_key.get(key, ()):
-                affected.add((self.tenant[slot], self.conv[slot]))
-                for other in self.linked.get(slot, ()):
-                    affected.add((self.tenant[other], self.conv[other]))
-        self._affected = affected
-        self._affected_tenants = {tenant for tenant, _ in affected}
-        valid: dict[int, tuple[dict, dict]] = {}
-        for tenant, (ver, wconv, plan, truncated) in list(self._plans.items()):
-            if ver != self.tenant_ver[tenant] or wconv != (
-                conv if tenant == requester else None
-            ):
-                del self._plans[tenant]
-            elif self.used.get(tenant, 0) > 0 and tenant not in self._affected_tenants:
-                valid[tenant] = plan
-                for name in truncated:
-                    self.counts[name] += 1
-        return valid
-
-    def _chain_entry(
-        self,
-        tenant: int,
-        conv: int,
-        protected: set[bytes],
-        writing_here: bool,
-        cost_ms: Callable[[Chunk], float],
-        span_ms: Callable[[int, int], float],
-    ) -> tuple:
-        """(writing_here, chunks, density, newest used_at, oldest stamp, entangled) of one chain:
-        what _chunks_of yields for it alone, tail first. entangled: a chunk of it holds a slot
-        of another chain, so the chains are not independent and the tenant is listed whole.
-        Cached unless the chain is affected by the protected set."""
-        key = tenant, conv
-        affected = key in self._affected
-        entry = None if affected else self._chain_cache.get(key)
-        if entry is not None and entry[0] == writing_here:
-            return entry
-        slots = self.chains[key]
-        members = sorted(slots, key=lambda s: (-self.pos[s], self.stamp[s]))
-        ceiling = self._write_ceiling(tenant, conv, key if writing_here else (0, 0))
-        oldest = min(self.stamp[s] for s in slots)
-        blocked = entangled = False
-        done: set[int] = set()
-        chunks: list[Chunk] = []
-        newest = 0.0
-        for member in members:
-            if member in done:
-                continue
-            pieces = self._evictable_pieces(member, protected if affected else _NOTHING)
-            if blocked or pieces is None or self.pos[member] <= ceiling:
-                blocked = True
-                continue
-            if not done.isdisjoint(pieces):
-                continue
-            done.update(pieces)
-            if not entangled:
-                entangled = any(
-                    self.conv[p] != conv or self.tenant[p] != tenant for p in pieces
-                )
-            chunks.append(self._chunk(pieces, oldest))
-            newest = max(newest, *(self.used_at[p] for p in pieces))
-        dens = chain_density(tenant, chunks, cost_ms, span_ms) if chunks else {}
-        entry = writing_here, chunks, dens, newest, oldest, entangled
-        if not affected:
-            self._chain_cache[key] = entry
-        return entry
-
-    def _build_plan(
-        self,
-        tenant: int,
-        requester: int,
-        conv: int,
-        cost_ms: Callable[[Chunk], float],
-        span_ms: Callable[[int, int], float],
-    ) -> tuple[dict, dict] | None:
-        """The tenant's first listing from per-chain entries, with _chunks_of's window and limit
-        applied across them in its order (chains by their oldest slot). None when the tenant
-        holds a slot with no conversation tag or chains that share chunks: _chunks_of lists
-        those whole."""
-        convs = self.tenant_chains.get(tenant)
-        if not convs:
-            return None
-        if len(self.tenant_lru.get(tenant, ())) != sum(
-            len(self.chains[tenant, c]) for c in convs
-        ):
-            return None  # slots with no conversation tag
-        entries = []
-        for c in convs:
-            entry = self._chain_entry(
-                tenant, c, self._protected, (tenant, c) == (requester, conv), cost_ms, span_ms
-            )
-            if entry[5]:
-                return None
-            entries.append((entry[4], c, entry))
-        entries.sort(key=lambda item: item[0])
-        lists: dict[object, list[Chunk]] = {}
-        dens: dict[tuple[int, int], float] = {}
-        ver = self.tenant_ver[tenant]
-        scanned = yielded = total = 0
-        why = ""
-        for i, (_, c, entry) in enumerate(entries):
-            scanned += 1
-            chunks = entry[1]
-            if chunks:
-                kept = chunks[: max(0, EVICT_VALUE_CHUNKS - total)]  # the limit is hard
-                if kept:
-                    lists[c] = kept
-                    if len(kept) == len(chunks):
-                        dens.update(entry[2])
-                        newest = entry[3]
-                    else:
-                        dens.update(chain_density(tenant, kept, cost_ms, span_ms))
-                        newest = max(self.used_at[p] for k in kept for p in k.members)
-                    self._chain_latest[tenant, kept[0].id, len(kept)] = ver, newest
-                    yielded += 1
-                    total += len(kept)
-            if (
-                yielded >= EVICT_VALUE_CHAINS
-                or scanned >= CHAIN_SCAN
-                or total >= EVICT_VALUE_CHUNKS
-            ):
-                if i + 1 < len(entries):  # chains were left unconsidered
-                    why = (
-                        "window"
-                        if yielded >= EVICT_VALUE_CHAINS
-                        else "scan"
-                        if scanned >= CHAIN_SCAN
-                        else "limit"
-                    )
-                    self.counts["chain_truncated_" + why] += 1
-                break
-        self._truncated[tenant] = ("chain_truncated_" + why,) if why else ()
-        return lists, dens
-
-    def _plans_keep(
-        self, plan_cache: dict[int, tuple[dict, dict]], requester: int, conv: int
-    ) -> None:
-        for tenant, plan in plan_cache.items():
-            if tenant not in self._plans and tenant not in self._affected_tenants:
-                self._plans[tenant] = (
-                    self.tenant_ver[tenant],
-                    conv if tenant == requester else None,
-                    plan,
-                    self._truncated.pop(tenant, ()),
-                )
-
-    def _log_select_timing(
-        self, elapsed, plan_cache, hits, n, requester, conv, partial, chosen
-    ) -> None:
-        """One SOM_POOL_TIMING line: candidates are the chunks listed across tenants (cached or
-        built), tenants_scanned those tenants, tenants_cached the ones answered from the cache.
-        mono_ns is time.monotonic_ns() at the end, the clock of the step log's *_ns fields."""
-        candidates = sum(
-            len(listed) for lists, _ in plan_cache.values() for listed in lists.values()
-        )
-        print(
-            "SOM_POOL_TIMING side=owner op=select "
-            f"ms={elapsed * 1e3:.3f} slots_requested={n} "
-            f"slots_chosen={0 if chosen is None else sum(c.slots for _, c, _ in chosen)} "
-            f"candidates={candidates} tenants_scanned={len(plan_cache)} "
-            f"tenants_cached={hits} tenants_holding={len(self.used)} "
-            f"requester={requester} conv={conv} partial={int(partial)} "
-            f"mode=smooth seq={self.seq} mono_ns={time.monotonic_ns()}",
-            flush=True,
-        )
-
-    def _victims_smooth(
-        self,
-        n: int,
-        protected: set[bytes],
-        requester: int,
-        partial: bool,
-        conv: int,
-    ) -> list[tuple[str, int]] | None:
-        now = self.clock()
-        curves: dict[tuple[int, str], Callable[[float], float]] = {}
-
-        def chain_p(tenant: int, chunks: list[Chunk]) -> float:
-            # The episode key of a chain without a conversation tag is its slot's (~slot).
-            first = chunks[0]
-            state = self.reuse.episodes.state_of(
-                tenant, (tenant, first.chain or ~first.id)
-            )
-            if (tenant, state) not in curves:
-                curves[tenant, state] = self.reuse.p_smooth(
-                    tenant, self.state_curves, self.smooth, state
-                )
-            # the chain's newest touch over all its chunks (min of the chunks' ages)
-            ver = self.tenant_ver[tenant]
-            # (a chain's chunks, at one version, are a prefix of the same tail-first order: the
-            # count says how far the request's blocked-below-a-write cut reaches)
-            memo = self._chain_latest.get((tenant, first.id, len(chunks)))
-            if memo is None or memo[0] != ver:
-                newest = max(self.used_at[s] for c in chunks for s in c.members)
-                if len(self._chain_latest) > 8 * self.slots:
-                    self._chain_latest.clear()
-                memo = self._chain_latest[tenant, first.id, len(chunks)] = (ver, newest)
-            return curves[tenant, state](max(0.0, now - memo[1]))
-
-        tokens = float(self.chunk_tokens or 1)
-        started = time.perf_counter()
-        plan_cache = self._plan_cache(protected, requester, conv)
-        self._protected = protected
-        hits = len(plan_cache)
-        cost_ms = lambda c: recompute_ms(self.recompute_cost, c.pos, tokens)  # noqa: E731
-        span_ms = lambda a, b: recompute_ms(self.recompute_cost, b, float(b - a))  # noqa: E731
-        chosen = select_victims_smooth(
-            n,
-            self.used,
-            self.batch_used,
-            self.slots,
-            self.smooth_floors(requester),
-            lambda tenant, batch_only, taken: self._listed(
-                tenant, batch_only, taken, protected, (requester, conv)
-            ),
-            chain_p,
-            cost_ms,
-            partial,
-            self.smooth,
-            span_ms,
-            plan_cache,
-            lambda tenant: self._build_plan(tenant, requester, conv, cost_ms, span_ms),
-        )
-        self._plans_keep(plan_cache, requester, conv)
-        elapsed = time.perf_counter() - started
-        self.select_ms.append(elapsed * 1000.0)
-        if POOL_TIMING_SAMPLE and timing_sampled():
-            self._log_select_timing(
-                elapsed, plan_cache, hits, n, requester, conv, partial, chosen
-            )
-        if chosen is None:
-            return None
-        victims: list[tuple[str, int]] = []
-        listed: set[int] = set()
-        for reason, chunk, log_value in chosen:
-            self.last_victim_log_value = log_value
-            for slot in chunk.members:
-                if slot not in listed:
-                    listed.add(slot)
-                    victims.append((reason, slot))
-        return victims
-
     def _victims(
         self,
         n: int,
@@ -2556,9 +1308,37 @@ class PoolIndex:
 
         With partial, whatever can be taken (possibly fewer than n) is returned.
         """
-        if self.pool_floor_mode == "smooth" and self.pool_share:
-            self._floor_active = self._active(requester)
-            return self._victims_smooth(n, protected, requester, partial, conv)
+        started = time.perf_counter()
+        victims = self._choose_victims(n, protected, requester, partial, conv)
+        elapsed = time.perf_counter() - started
+        self.select_ms.append(elapsed * 1000.0)
+        if POOL_TIMING_SAMPLE and timing_sampled():
+            self._log_select_timing(elapsed, victims, n, requester, conv, partial)
+        return victims
+
+    def _log_select_timing(
+        self, elapsed, victims, n, requester, conv, partial
+    ) -> None:
+        """One SOM_POOL_TIMING line per sampled victim choice. mono_ns is time.monotonic_ns() at
+        the end, the clock of the step log's *_ns fields."""
+        print(
+            "SOM_POOL_TIMING side=owner op=select "
+            f"ms={elapsed * 1e3:.3f} slots_requested={n} "
+            f"slots_chosen={0 if victims is None else len(victims)} "
+            f"tenants_holding={len(self.used)} requester={requester} conv={conv} "
+            f"partial={int(partial)} mode=window seq={self.seq} "
+            f"mono_ns={time.monotonic_ns()}",
+            flush=True,
+        )
+
+    def _choose_victims(
+        self,
+        n: int,
+        protected: set[bytes],
+        requester: int,
+        partial: bool,
+        conv: int,
+    ) -> list[tuple[str, int]] | None:
         oldest = {t: self.stamp[next(iter(lru))] for t, lru in self.tenant_lru.items()}
 
         def chunks_of(tenant: int, batch_only: bool, taken: set[int]):
@@ -2595,11 +1375,6 @@ class PoolIndex:
             return ordered
 
         self._floor_active = self._active(requester)
-        weight = (
-            self.return_weights(requester)
-            if self.pool_floor_mode == "p_return"
-            else None
-        )
         chosen = select_victims(
             n,
             self.used,
@@ -2614,7 +1389,6 @@ class PoolIndex:
             by_value if self.evict_value and self.pool_share else order_chunks,
             self.pool_share,
             self.min_share_tenants,
-            weight,
         )
         if chosen is None:
             return None
@@ -2850,7 +1624,7 @@ class PoolIndex:
         long, so they have no such exemption and also a cap of their own. A refused READY key
         comes back MISSING with PIN_REFUSED as its writer.
         """
-        tenant, _, conv, state = self._owner_state(owner)
+        tenant, _, conv = self._owner(owner)
         self.meter.advance()
         self.last_seen[tenant] = self.clock()
         slots = [self._best(key) for key in keys]
@@ -2878,8 +1652,6 @@ class PoolIndex:
                 replies.append(
                     [self.phase[slot], slot, self.gen[slot], self.writer[slot]]
                 )
-        if state is not None and conv:  # after the touches: they may have restarted the episode
-            self.reuse.episodes.retag(tenant, (tenant, conv), state)
         return replies
 
     def _lease_admitted(self, tenant: int, new: int, held: int | None = None) -> bool:
@@ -2949,35 +1721,21 @@ class PoolIndex:
             self._unpin(rank, slot)
 
     def _owner(self, owner) -> tuple[int, int, int]:
-        """(tenant, class, conversation tag) from a request's owner, [tenant, class, tag] or
-        [tenant, class, tag, state]; anything malformed is the shared unattributed tenant, never
-        an error."""
-        return self._owner_state(owner)[:3]
-
-    def _owner_state(self, owner) -> tuple[int, int, int, str | None]:
-        """_owner plus the chain state the optional fourth element names (None: no state sent)."""
+        """(tenant, class, conversation tag) from a request's owner, [tenant, class, tag];
+        anything malformed is the shared unattributed tenant, never an error."""
         try:
-            if len(owner) in (3, 4):
-                tenant, cls, conv, *rest = owner
+            if len(owner) == 3:
+                tenant, cls, conv = owner
                 if (
-                    all(type(v) is int for v in (tenant, cls, conv, *rest))
+                    all(type(v) is int for v in (tenant, cls, conv))
                     and 0 <= tenant < TENANT_MAX
                     and 0 <= cls <= BATCH
                     and 0 <= conv < 1 << 63
-                    and all(0 <= v < len(STATES) for v in rest)
                 ):
-                    return tenant, cls, conv, STATES[rest[0]] if rest else None
+                    return tenant, cls, conv
         except (TypeError, ValueError):
             pass
-        return UNATTRIBUTED, INTERACTIVE, 0, None
-
-    def op_set_state(self, rank, tenant, conv, state):
-        """The gateway's word on how a conversation's last response ended: state is an index into
-        STATES. Applies to the chain's open episode only; returns whether one was open."""
-        tenant, _, conv, name = self._owner_state([tenant, INTERACTIVE, conv, state])
-        if not conv or name is None:
-            return False
-        return self.reuse.episodes.retag(tenant, (tenant, conv), name)
+        return UNATTRIBUTED, INTERACTIVE, 0
 
     def op_alloc(self, rank, keys, reserved, protected, owner=None, positions=None):
         """A WRITING slot per key, invisible to lookup. Returns [slots, gens, evicted keys].
@@ -2991,7 +1749,7 @@ class PoolIndex:
         """
         if not all(0 < len(key) <= KEY_MAX for key in keys):
             raise ValueError("bad pool key")
-        tenant, cls, conv, state = self._owner_state(owner)
+        tenant, cls, conv = self._owner(owner)
         self.meter.advance()
         self.last_seen[tenant] = self.clock()
         keep = set(protected) | set(keys)
@@ -3017,10 +1775,6 @@ class PoolIndex:
                 break
             self.reuse.stored(key)
             self._tail_seen(key, "store")
-            chain = (tenant, conv or ~slot)
-            self.reuse.episodes.begin(tenant, chain)
-            if state is not None:
-                self.reuse.episodes.set_state(tenant, chain, state)
             self.phase[slot], self.pins[slot], self.writer[slot] = WRITING, 0, rank
             self.gen[slot] += 1
             self.tenant[slot], self.cls[slot], self.conv[slot] = tenant, cls, conv
@@ -3159,27 +1913,16 @@ class PoolIndex:
     def op_set_policy(self, rank, policy):
         """The gateway's live knobs for the pool: evict_value (bool), pool_share (bool; off is
         plain oldest-first across tenants), pool_active_window_s (30..86400), pool_min_share_tenants
-        (1..64), pool_floor_mode (window | p_return | smooth) and, for smooth, pool_return_curve
-        (ReturnCurve params), pool_recompute_cost (token_ms, pair_ms) and pool_smooth (SMOOTH_RANGES
-        knobs). Unknown names, wrong types and
-        out-of-range values are ignored; returns what is in force."""
+        (1..64). Unknown names (retired ones too: pool_floor_mode, pool_smooth, pool_return_curve,
+        pool_recompute_cost), wrong types and out-of-range values are ignored; returns what is
+        in force."""
         if isinstance(policy, dict):
             self._apply_policy(policy)
-        by_state = (
-            dict(pool_return_curve_states={s: c.params() for s, c in self.state_curves.items()})
-            if any(c is not self.return_curve for c in self.state_curves.values())
-            else {}
-        )
         return dict(
             evict_value=self.evict_value,
             pool_share=self.pool_share,
             pool_active_window_s=self.active_window_s,
             pool_min_share_tenants=self.min_share_tenants,
-            pool_floor_mode=self.pool_floor_mode,
-            pool_return_curve=self.return_curve.params(),
-            pool_recompute_cost=dict(self.recompute_cost),
-            pool_smooth=dict(self.smooth),
-            **by_state,
         )
 
     def _apply_policy(self, policy: dict) -> None:
@@ -3194,41 +1937,6 @@ class PoolIndex:
         tenants = policy.get("pool_min_share_tenants")
         if type(tenants) is int and 1 <= tenants <= 64:
             self._min_share_tenants = tenants
-        if policy.get("pool_floor_mode") in FLOOR_MODES:
-            self.pool_floor_mode = policy["pool_floor_mode"]
-        raw_curve = policy.get("pool_return_curve")
-        if isinstance(raw_curve, dict) and set(raw_curve) & set(STATES):
-            for state, params in raw_curve.items():  # a prior curve per chain state
-                curve = ReturnCurve.parse(params) if state in STATES else None
-                if curve is not None:
-                    self.state_curves[state] = curve
-            self.return_curve = self.state_curves[DEFAULT_STATE]
-        else:
-            curve = ReturnCurve.parse(raw_curve)
-            if curve is not None:
-                self.return_curve = curve
-                self.state_curves = dict.fromkeys(STATES, curve)
-        cost = policy.get("pool_recompute_cost")
-        if isinstance(cost, dict):
-            for name in self.recompute_cost:
-                if _finite(cost.get(name), 0.0, 1e6):
-                    self.recompute_cost[name] = float(cost[name])
-        smooth = policy.get("pool_smooth")
-        if isinstance(smooth, dict):
-            for name, (lo, hi) in SMOOTH_RANGES.items():
-                if name not in ("fair_R", "fair_k") and _finite(smooth.get(name), lo, hi):
-                    self.smooth[name] = float(smooth[name])
-            if type(smooth.get("learn")) is bool:
-                self.smooth["learn"] = smooth["learn"]
-            if _finite(smooth.get("fair_R"), *SMOOTH_RANGES["fair_R"]):  # R wins over k
-                self.smooth["fair_R"], self.fair_by = float(smooth["fair_R"]), "R"
-            elif _finite(smooth.get("fair_k"), *SMOOTH_RANGES["fair_k"]):
-                self.smooth["fair_k"], self.fair_by = float(smooth["fair_k"]), "k"
-            clip = self.smooth["fair_clip"]
-            if self.fair_by == "R":
-                self.smooth["fair_k"] = fair_k_from_R(self.smooth["fair_R"], clip)
-            else:
-                self.smooth["fair_R"] = fair_R_from_k(self.smooth["fair_k"], clip)
 
     def op_reset(self, rank, drop_ready):
         """Forget what this rank holds: pins, reservations, unpublished writes.
@@ -3303,30 +2011,14 @@ class PoolIndex:
             reuse=self.reuse.export(),
             evict_value=self.evict_value,
             pool_share=self.pool_share,
-            pool_floor_mode=self.pool_floor_mode,
             # `floor` / `tenants_active` above are the METER's: window-based, they define the
-            # excess counters. The floor eviction actually uses is eviction_floor (slots), from
-            # eviction_n_active tenants, and follows pool_floor_mode.
+            # excess counters. eviction_floor (slots) is the floor eviction actually uses, from
+            # eviction_n_active tenants.
             meter_floor_basis="window",
             eviction_floor=fairness["pool_floor_slots"],
             eviction_n_active=fairness["pool_n_active"],
-            floor_p_return={
-                str(t): w for t, w in self.return_weights().items() if t != UNATTRIBUTED
-            },
             evict_value_scored=self.value_scored,
             evict_value_reordered=self.value_reordered,
-            floor_smooth_slots={
-                str(t): round(f, 3)
-                for t, f in self.smooth_floors().items()
-                if t != UNATTRIBUTED
-            }
-            if self.pool_floor_mode == "smooth"
-            else {},
-            floor_weights=(
-                {str(t): w for t, w in self.return_weights().items() if t != UNATTRIBUTED}
-                if self.pool_floor_mode == "smooth"
-                else {}
-            ),
             pool_select_ms_p99=percentile(self.select_ms, 0.99),
             pool_select_calls=len(self.select_ms),
             chain_truncated={
@@ -3334,7 +2026,6 @@ class PoolIndex:
                 for k, v in self.counts.items()
                 if k.startswith("chain_truncated_")
             },
-            evict_victim_log_value=self.last_victim_log_value,
             evictions_by_reason={
                 k[len("evict_") :]: v
                 for k, v in self.counts.items()
@@ -3402,14 +2093,6 @@ class PoolIndex:
         active = self._active()
         floor = share_floor(self.slots, len(active), self.min_share_tenants)
         n_eff, floor_eff = float(len(active)), float(floor)
-        if self.pool_floor_mode == "p_return":  # the floor eviction is using
-            n_eff = sum(self.return_weights().values())
-            floor_eff = max(1.0, self.slots / max(n_eff, self.min_share_tenants))
-        elif (
-            self.pool_floor_mode == "smooth"
-        ):  # a tenant's own floor is its weight x this
-            n_eff = sum(self.return_weights().values())
-            floor_eff = self.slots / soft_max_tenants(n_eff, self.min_share_tenants)
         held = [self.used[t] for t in active if t in self.used]
         return dict(
             tenants=len(self.used),
@@ -3697,7 +2380,6 @@ class Server:
         if self.index is None:
             return
         self._flush_deltas()
-        self.index.refresh_evidence()
         events, self.index.tail_events = self.index.tail_events, []
         for kind, record in events:
             print(f"SOM_POOL_TAIL{kind.upper()} {json.dumps(record, separators=(',', ':'))}", flush=True)

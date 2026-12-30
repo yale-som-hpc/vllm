@@ -35,7 +35,6 @@ from vllm.v1.kv_offload.cpu.som_pool.pool_owner import (
     MISSING,
     PIN_REFUSED,
     READY,
-    STATES,
     PoolClient,
 )
 from vllm.v1.kv_offload.cpu.som_pool.pool_trace import PoolTrace
@@ -51,9 +50,7 @@ UNATTRIBUTED_OWNER = [0, 0, 0]  # tenant, class, conversation tag
 
 
 def request_owner(req_context) -> list[int]:
-    """[tenant, class, conversation tag] or [tenant, class, conversation tag, chain state] the
-    gateway sent in kv_transfer_params["som_cache"]; the state is an index into pool_owner.STATES
-    and an owner without it (three elements) names no state.
+    """[tenant, class, conversation tag] the gateway sent in kv_transfer_params["som_cache"].
 
     The gateway maps its salted tenant id to a small integer and never sends the id itself.
     A request without a well-formed tag (a client of the engine that is not the gateway, an
@@ -63,9 +60,8 @@ def request_owner(req_context) -> list[int]:
     tag = params.get("som_cache") if isinstance(params, dict) else None
     if (
         isinstance(tag, list)
-        and len(tag) in (3, 4)
+        and len(tag) == 3
         and all(type(v) is int and v >= 0 for v in tag)
-        and all(v < len(STATES) for v in tag[3:])
     ):
         return list(tag)
     return list(UNATTRIBUTED_OWNER)
